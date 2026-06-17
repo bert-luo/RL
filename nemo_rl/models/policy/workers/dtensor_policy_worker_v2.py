@@ -1012,6 +1012,7 @@ class DTensorPolicyWorkerV2Impl(
         prompt_len: int,
         feature_layers: list[float],
         embed_method: str,
+        anchor_offset: "int | None" = None,
     ) -> BatchedDataDict[Any]:
         """Extract per-block L2-normalized hidden-state features from a strided sequence.
 
@@ -1062,6 +1063,7 @@ class DTensorPolicyWorkerV2Impl(
             device=device,
             batch_size=B,
             dtype=model_dtype,
+            anchor_offset=anchor_offset,
         )
 
         self.model.eval()

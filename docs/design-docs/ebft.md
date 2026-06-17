@@ -22,7 +22,7 @@ run live (SLURM job 49108). See §Option-2 below.
 | E5-smoke | 2-step integration test on Qwen2.5-1.5B (real GPU, 1 GPU) | ✅ passed |
 | E5-smoke-8gpu | 5-step integration test on Qwen2.5-1.5B (8-GPU, dp_size=8) | ✅ passed (SLURM jobs 48879, 49105, 49106 — note: sacct shows FAILED/exit-15 but this is Ray head SIGTERM during cleanup, driver exit=0 "Training complete after 5 steps.") |
 | E6 | 8-GPU 2-epoch parity run (global batch 64, 12500 steps) | 🔄 RUNNING — SLURM job 49108 (GT causal fix B4; raw-doc anchor; prior: 49026 cancelled ~2480, 48900 bad config path, 48880 cancelled ~2340) |
-| E6-B5 | Same run with anchor_offset=question_len (blocks in answer span) | 🔄 RUNNING — SLURM job 49XXX (launched in parallel with 49108 for comparison) |
+| E6-B5 | Same run with anchor_offset=question_len (blocks in answer span) | 🔄 RUNNING — SLURM job 49123 (launched in parallel with 49108 for comparison) |
 | E7 | DCP→HF conversion → HumanEval pass@{1,4,16} | ⬜ TODO |
 
 ## Phase D status (overnight run)

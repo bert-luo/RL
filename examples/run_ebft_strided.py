@@ -315,6 +315,7 @@ def main() -> None:
                 gen_len=gen_len,
                 feature_layers=feature_layers,
                 embed_method=embed_method,
+                anchor_offset=anchor_offset,
             )
             gen_features = gen_feat_out["features"]  # [B*n, num_blocks, D]
 

@@ -876,6 +876,7 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
         gen_len: int,
         feature_layers: list[float],
         embed_method: str,
+        anchor_offset: "int | None" = None,
     ) -> BatchedDataDict[Any]:
         """Extract per-block L2-normalized features from a strided full sequence.
 
@@ -918,6 +919,7 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
                 "prompt_len": prompt_len,
                 "feature_layers": feature_layers,
                 "embed_method": embed_method,
+                "anchor_offset": anchor_offset,
             },
         )
         return BatchedDataDict.from_batches(
