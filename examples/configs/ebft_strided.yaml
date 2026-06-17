@@ -30,7 +30,20 @@ ebft_strided:
   # ---- reward ----
   alignment_coef: 1.0
   diversity_coef: 0.5
+  # ZCA whitening on feature vectors before cosine-similarity scoring (matches Axolotl).
+  # This is feature-space decorrelation, distinct from reward z-scoring.
   use_whitening: true
+
+  # ---- advantage estimation ----
+  # "rloo": REINFORCE leave-one-out (reward_i - mean(rewards_{j≠i})); matches OpenRLHF.
+  # "none": pass raw rewards directly (legacy behaviour, prone to collapse).
+  advantage_estimator: rloo
+
+  # ---- CE auxiliary loss ----
+  # Weight on the next-token CE loss computed on the original document tokens.
+  # Anchors the model's language modeling and prevents policy collapse when the
+  # RL signal has low variance. Matches OpenRLHF ce_loss_coef=0.03.
+  ce_coef: 0.03
 
   # ---- training ----
   # 2 epochs on sjelassi/opencode-instruct_100k_200tok (100k docs / doc_batch 16 = 6250 steps/epoch)

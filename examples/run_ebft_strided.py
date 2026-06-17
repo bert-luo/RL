@@ -8,8 +8,9 @@ Flow per training step:
       matching OpenRLHF / Axolotl behaviour)
   4. get_strided_features on gen_out → gen features [B*n, num_blocks, D]
   5. Rearrange features into (doc×block) groups → feature_matching_rewards_and_metrics
-  6. prepare_for_training → train_strided → prepare_for_lp_inference
-  7. Log metrics to console / W&B / TensorBoard
+  6. Compute per-block advantages (RLOO or raw rewards)
+  7. prepare_for_training → train_strided (REINFORCE + optional CE loss) → prepare_for_lp_inference
+  8. Log metrics to console / W&B / TensorBoard
 
 Run:
   uv run python examples/run_ebft_strided.py
@@ -27,6 +28,7 @@ from datasets import load_dataset
 from omegaconf import OmegaConf
 
 from nemo_rl.algorithms.ebft import (
+    compute_rloo_advantages,
     feature_matching_rewards_and_metrics,
     num_blocks_for_doc,
 )
@@ -189,6 +191,8 @@ def main() -> None:
     alignment_coef = ebft_cfg["alignment_coef"]
     diversity_coef = ebft_cfg["diversity_coef"]
     use_whitening = ebft_cfg["use_whitening"]
+    advantage_estimator = ebft_cfg.get("advantage_estimator", "rloo")
+    ce_coef = float(ebft_cfg.get("ce_coef", 0.0))
     max_steps = ebft_cfg["max_steps"]
     log_every = ebft_cfg["log_every"]
     save_every = ebft_cfg["save_every"]
@@ -320,7 +324,7 @@ def main() -> None:
             gen_features = gen_feat_out["features"]  # [B*n, num_blocks, D]
 
             # ----------------------------------------------------------------
-            # 4. Rewards
+            # 4. Rewards and advantages
             # ----------------------------------------------------------------
             rewards_2d, reward_metrics = _compute_block_rewards(
                 gen_features.float(),
@@ -331,13 +335,18 @@ def main() -> None:
                 use_whitening=use_whitening,
             )  # [B*n, num_blocks]
 
+            if advantage_estimator == "rloo":
+                advantages_2d = compute_rloo_advantages(rewards_2d, n_samples_per_prompt=n)
+            else:
+                advantages_2d = rewards_2d
+
             # ----------------------------------------------------------------
             # 5. Training step
             # ----------------------------------------------------------------
             train_data = BatchedDataDict(
                 {
                     "full_sequences": gen_out["full_sequences"],
-                    "rewards": rewards_2d,
+                    "rewards": advantages_2d,
                     "num_blocks": gen_out["num_blocks"],
                     "prompt_len": gen_out["prompt_len"],
                 }
@@ -350,8 +359,9 @@ def main() -> None:
                     stride=stride,
                     context_length=context_length,
                     gen_len=gen_len,
-                    whiten_rewards=use_whitening,
                     anchor_offset=anchor_offset,
+                    ce_coef=ce_coef,
+                    doc_input_ids=doc_batch if ce_coef > 0.0 else None,
                 )
             finally:
                 policy.prepare_for_lp_inference()
@@ -363,17 +373,24 @@ def main() -> None:
             # ----------------------------------------------------------------
             if global_step % log_every == 0:
                 m = metrics_list[0] if metrics_list else {}
+                adv_mean = float(advantages_2d.mean())
+                adv_std = float(advantages_2d.std())
                 log_dict = {
                     "train/loss": m.get("loss"),
+                    "train/ce_loss": m.get("ce_loss"),
                     "train/grad_norm": m.get("grad_norm"),
                     "train/lr": m.get("lr"),
                     "train/num_blocks": actual_num_blocks,
                     "train/anchor_offset": anchor_offset,
+                    "train/advantage_mean": adv_mean,
+                    "train/advantage_std": adv_std,
                     **reward_metrics,
                 }
                 logger.log_metrics(log_dict, step=global_step)
+                ce_str = f"  ce={m.get('ce_loss', 0):.4f}" if ce_coef > 0.0 else ""
                 print(
-                    f"[step {global_step:5d}] loss={m.get('loss', float('nan')):.4f}  "
+                    f"[step {global_step:5d}] loss={m.get('loss', float('nan')):.4f}"
+                    f"{ce_str}  "
                     f"grad_norm={m.get('grad_norm', float('nan')):.4f}  "
                     f"lr={m.get('lr', 0):.2e}  "
                     f"align={reward_metrics.get('ebft/alignment', 0):.4f}  "

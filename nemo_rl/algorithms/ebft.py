@@ -504,6 +504,32 @@ def expand_ground_truth_features(
     return gt_features.repeat_interleave(num_samples_per_prompt, dim=0)
 
 
-# Note: the optional cross-entropy auxiliary term (gamma * L_CE on ground-truth
-# tokens) is applied in the loss function, not here, so the reward stays a pure
-# function of features. See the EBFT recipe for that wiring.
+def compute_rloo_advantages(
+    rewards: torch.Tensor,
+    n_samples_per_prompt: int,
+) -> torch.Tensor:
+    """REINFORCE Leave-One-Out (RLOO) advantage estimation.
+
+    For each sample i, the advantage is ``reward_i − mean(rewards_{j≠i})``,
+    where the mean is taken over the ``n_samples_per_prompt − 1`` other samples
+    that share the same prompt.  When ``n_samples_per_prompt == 1`` there are no
+    "others", so advantages equal rewards (no baseline subtraction).
+
+    Args:
+        rewards: ``[B * n, num_blocks]`` reward tensor in GRPO repeat-interleave
+            layout (contiguous groups of ``n`` samples per prompt).
+        n_samples_per_prompt: group size ``n``.
+
+    Returns:
+        ``[B * n, num_blocks]`` advantage tensor.
+    """
+    B_n, num_blocks = rewards.shape
+    n = n_samples_per_prompt
+    if n <= 1:
+        return rewards.clone()
+    B = B_n // n
+    grouped = rewards.view(B, n, num_blocks)
+    group_sum = grouped.sum(dim=1, keepdim=True)          # [B, 1, num_blocks]
+    loo_mean = (group_sum - grouped) / (n - 1)            # [B, n, num_blocks]
+    advantages = grouped - loo_mean                        # [B, n, num_blocks]
+    return advantages.view(B_n, num_blocks)

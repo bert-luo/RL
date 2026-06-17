@@ -982,18 +982,24 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
         stride: int,
         context_length: int,
         gen_len: int,
-        whiten_rewards: bool = True,
         anchor_offset: "int | None" = None,
+        ce_coef: float = 0.0,
+        doc_input_ids: "torch.Tensor | None" = None,
     ) -> list[dict[str, Any]]:
         """Single REINFORCE training step on a strided packed sequence batch.
 
         Dispatches to ``train_strided`` on each DP-sharded worker.
-        ``data`` must contain ``full_sequences``, ``rewards``, ``num_blocks``, and
-        ``prompt_len`` (``num_blocks``/``prompt_len`` are extracted as scalars and
-        passed as common kwargs so that ``shard_by_batch_size`` only sees the
-        batch-indexed tensors).
+        ``data`` must contain ``full_sequences``, ``rewards`` (pre-computed
+        advantages), ``num_blocks``, and ``prompt_len``.  The scalar fields
+        are extracted and forwarded as common kwargs so that
+        ``shard_by_batch_size`` only sees batch-indexed tensors.
 
-        Returns a list of per-worker metric dicts (loss, grad_norm, lr).
+        ``doc_input_ids`` (original document tokens for the CE auxiliary loss)
+        is broadcast to all workers rather than sharded, since its batch size
+        (number of documents) may differ from ``full_sequences`` (documents ×
+        samples per prompt).
+
+        Returns a list of per-worker metric dicts (loss, ce_loss, grad_norm, lr).
         """
         num_blocks = int(data["num_blocks"].flatten()[0].item())
         prompt_len = int(data["prompt_len"].flatten()[0].item())
@@ -1024,8 +1030,9 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
                 "gen_len": gen_len,
                 "num_blocks": num_blocks,
                 "prompt_len": prompt_len,
-                "whiten_rewards": whiten_rewards,
                 "anchor_offset": anchor_offset,
+                "ce_coef": ce_coef,
+                "doc_input_ids": doc_input_ids,
             },
         )
         return self.worker_group.get_all_worker_results(futures)

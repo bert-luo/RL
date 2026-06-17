@@ -1208,17 +1208,24 @@ class DTensorPolicyWorkerV2Impl(
         gen_len: int,
         num_blocks: int,
         prompt_len: int,
-        whiten_rewards: bool = True,
         anchor_offset: "int | None" = None,
+        ce_coef: float = 0.0,
+        doc_input_ids: "torch.Tensor | None" = None,
     ) -> dict[str, Any]:
         """Single REINFORCE training step on a strided packed sequence batch.
 
         Runs one forward + backward pass using the full 4D strided attention mask.
-        The per-block sum of log-probs is weighted by the (optionally whitened) reward
-        for that block, producing a standard REINFORCE policy gradient loss.
+        The per-block sum of log-probs is weighted by the per-block advantage
+        (pre-computed by the caller, e.g. via RLOO), producing a standard
+        REINFORCE policy gradient loss.
+
+        Optionally adds a cross-entropy auxiliary loss on the original document
+        tokens (``doc_input_ids``) to anchor the model's language modeling, weighted
+        by ``ce_coef``.  This mirrors OpenRLHF's ``ce_loss_coef`` and prevents
+        policy collapse when the RL signal has low variance.
 
         Log-prob source positions match the generation convention:
-          - step 0, block b: logit at ``context_length + b * stride - 1``
+          - step 0, block b: logit at ``anchor_offset + b * stride - 1``
           - step > 0, block b: logit at ``prompt_len + (step - 1) * num_blocks + b``
         These are the exact positions sampled from during generation.
 
@@ -1229,13 +1236,16 @@ class DTensorPolicyWorkerV2Impl(
         Args:
             data: BatchedDataDict with:
                 ``full_sequences [B, prompt_len + num_blocks * gen_len]``
-                ``rewards [B, num_blocks]``
+                ``rewards [B, num_blocks]`` (pre-computed advantages)
             stride, context_length, gen_len: strided layout parameters.
             num_blocks, prompt_len: scalars matching the generation call.
-            whiten_rewards: z-score normalize rewards before computing loss.
+            anchor_offset: first block anchor position (default: context_length).
+            ce_coef: weight on the auxiliary CE loss (0 disables it).
+            doc_input_ids: ``[B_doc, doc_len]`` original document tokens for CE
+                loss.  Required when ``ce_coef > 0``; ignored otherwise.
 
         Returns:
-            dict with ``loss`` (float), ``grad_norm`` (float), ``lr`` (float).
+            dict with ``loss``, ``grad_norm``, ``lr``, and ``ce_loss`` (floats).
         """
         if self.enable_seq_packing or self.tp_size > 1 or self.cp_size > 1:
             raise NotImplementedError(
@@ -1245,7 +1255,7 @@ class DTensorPolicyWorkerV2Impl(
 
         data.to("cuda")
         full_sequences = data["full_sequences"]  # [B, S]
-        rewards = data["rewards"].float()        # [B, num_blocks]
+        advantages = data["rewards"].float()     # [B, num_blocks] — pre-computed advantages
         B, seq_len = full_sequences.shape
         device = full_sequences.device
         model_dtype = next(self.model.parameters()).dtype
@@ -1268,6 +1278,21 @@ class DTensorPolicyWorkerV2Impl(
         self.model.train()
         self.optimizer.zero_grad()
 
+        # Optional CE auxiliary loss on the original document tokens.
+        # Computed first (shorter sequences) to minimise peak memory.
+        ce_loss_val = 0.0
+        if ce_coef > 0.0 and doc_input_ids is not None:
+            doc_ids = doc_input_ids.to(device)
+            with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+                ce_out = self.model(doc_ids, return_dict=True)
+            ce_logits = ce_out.logits.float()  # [B_doc, doc_len, V]
+            ce_loss = torch.nn.functional.cross_entropy(
+                ce_logits[:, :-1].reshape(-1, ce_logits.shape[-1]),
+                doc_ids[:, 1:].reshape(-1),
+            )
+            ce_loss_val = ce_loss.detach().cpu().item()
+
+        # RL forward pass with the full strided packed sequence.
         with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
             output = self.model(
                 full_sequences,
@@ -1283,34 +1308,27 @@ class DTensorPolicyWorkerV2Impl(
         src_list, tgt_list = [], []
         for step in range(gen_len):
             for blk in range(num_blocks):
-                if step == 0:
-                    src = _anchor + blk * stride - 1
-                else:
-                    src = prompt_len + (step - 1) * num_blocks + blk
+                src = (_anchor + blk * stride - 1) if step == 0 else (prompt_len + (step - 1) * num_blocks + blk)
                 tgt = prompt_len + step * num_blocks + blk
                 src_list.append(src)
                 tgt_list.append(tgt)
 
         src_idx = torch.tensor(src_list, device=device)  # [G]
         tgt_idx = torch.tensor(tgt_list, device=device)  # [G]
-        G = len(src_list)  # gen_len * num_blocks
 
-        src_logits = logits.index_select(1, src_idx)          # [B, G, V]
-        targets = full_sequences.index_select(1, tgt_idx)     # [B, G]
+        src_logits = logits.index_select(1, src_idx)       # [B, G, V]
+        targets = full_sequences.index_select(1, tgt_idx)  # [B, G]
 
-        log_probs = torch.log_softmax(src_logits, dim=-1)
-        tok_lp = log_probs.gather(2, targets.unsqueeze(-1)).squeeze(-1)  # [B, G]
-
-        # reshape to [B, gen_len, num_blocks] then sum over gen_len → [B, num_blocks]
+        tok_lp = (
+            torch.log_softmax(src_logits, dim=-1)
+            .gather(2, targets.unsqueeze(-1))
+            .squeeze(-1)
+        )  # [B, G]
         per_block_lp = tok_lp.view(B, gen_len, num_blocks).sum(dim=1)  # [B, num_blocks]
 
-        if whiten_rewards:
-            mean_r = rewards.mean()
-            std_r = rewards.std()
-            rewards = (rewards - mean_r) / (std_r + 1e-8)
-
-        loss = -(rewards * per_block_lp).mean()
-        loss.backward()
+        rl_loss = -(advantages * per_block_lp).mean()
+        total_loss = rl_loss + ce_coef * ce_loss if ce_coef > 0.0 and doc_input_ids is not None else rl_loss
+        total_loss.backward()
 
         grad_norm = scale_grads_and_clip_grad_norm(
             self.max_grad_norm,
@@ -1332,7 +1350,8 @@ class DTensorPolicyWorkerV2Impl(
         self.scheduler.step()
 
         return {
-            "loss": loss.detach().cpu().item(),
+            "loss": rl_loss.detach().cpu().item(),
+            "ce_loss": ce_loss_val,
             "grad_norm": float(grad_norm) if grad_norm is not None else 0.0,
             "lr": self.optimizer.param_groups[0]["lr"],
         }
