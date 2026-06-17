@@ -44,6 +44,9 @@ ENV_REGISTRY: Dict[str, EnvRegistryEntry] = {
     "reward_model": {
         "actor_class_fqn": "nemo_rl.environments.reward_model_environment.RewardModelEnvironment",
     },
+    "feature_matching": {
+        "actor_class_fqn": "nemo_rl.environments.feature_matching_environment.FeatureMatchingEnvironment",
+    },
     "code_jaccard": {
         "actor_class_fqn": "nemo_rl.environments.code_jaccard_environment.CodeJaccardEnvironment",
     },

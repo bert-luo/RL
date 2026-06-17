@@ -36,6 +36,10 @@ from nemo_rl.data.datasets.response_datasets.oai_format_dataset import (
     OpenAIFormatDataset,
 )
 from nemo_rl.data.datasets.response_datasets.oasst import OasstDataset
+from nemo_rl.data.datasets.response_datasets.opencode_instruct import (
+    OpenCodeInstructEBFTDataset,
+    OpenCodeInstructStridedEBFTDataset,
+)
 from nemo_rl.data.datasets.response_datasets.openmathinstruct2 import (
     OpenMathInstruct2Dataset,
 )
@@ -57,6 +61,8 @@ DATASET_REGISTRY = {
     "geometry3k": Geometry3KDataset,
     "HelpSteer3": HelpSteer3Dataset,
     "open_assistant": OasstDataset,
+    "OpenCodeInstruct": OpenCodeInstructEBFTDataset,
+    "OpenCodeInstructStrided": OpenCodeInstructStridedEBFTDataset,
     "OpenMathInstruct-2": OpenMathInstruct2Dataset,
     "refcoco": RefCOCODataset,
     "squad": SquadDataset,
@@ -110,6 +116,8 @@ __all__ = [
     "NemoGymDataset",
     "NemotronCascade2SFTMathDataset",
     "OasstDataset",
+    "OpenCodeInstructEBFTDataset",
+    "OpenCodeInstructStridedEBFTDataset",
     "OpenAIFormatDataset",
     "OpenMathInstruct2Dataset",
     "RefCOCODataset",

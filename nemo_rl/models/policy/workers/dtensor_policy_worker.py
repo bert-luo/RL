@@ -55,6 +55,7 @@ from nemo_rl.algorithms.logits_sampling_utils import (
     apply_top_k_top_p,
     need_top_k_or_top_p_filtering,
 )
+from nemo_rl.algorithms.ebft import pool_features
 from nemo_rl.algorithms.loss import SequencePackingLossWrapper, prepare_loss_input
 from nemo_rl.algorithms.loss.interfaces import LossFunction, LossType
 from nemo_rl.algorithms.utils import mask_out_neg_inf_logprobs
@@ -78,6 +79,7 @@ from nemo_rl.models.huggingface.common import (
 from nemo_rl.models.policy import PolicyConfig
 from nemo_rl.models.policy.interfaces import (
     ColocatablePolicyInterface,
+    FeaturesOutputSpec,
     LogprobOutputSpec,
     ScoreOutputSpec,
 )
@@ -441,7 +443,16 @@ class DTensorPolicyWorkerImpl(
         ordered_names = sorted(buf_dict.keys())
         for name in ordered_names:
             buf = buf_dict[name]
-            torch.distributed.broadcast(to_local_if_dtensor(buf), src=0)
+            local = to_local_if_dtensor(buf)
+            if local.is_cuda:
+                torch.distributed.broadcast(local, src=0)
+            else:
+                # The process group is NCCL (GPU-only). Some models (e.g. gemma4)
+                # keep buffers on CPU (rotary inv_freq, masks); NCCL cannot
+                # broadcast CPU tensors. Round-trip through a temporary CUDA copy.
+                tmp = local.cuda()
+                torch.distributed.broadcast(tmp, src=0)
+                local.copy_(tmp.to(local.device))
 
         if self.cpu_offload:
             self.model = self.move_to_device(self.model, "cpu")
@@ -1421,6 +1432,79 @@ class DTensorPolicyWorkerImpl(
             }
         )
         return return_data
+
+    @wrap_with_nvtx_name("dtensor_policy_worker/get_features")
+    def get_features(
+        self,
+        data: BatchedDataDict[Any],
+        feature_layers: list[float],
+        embed_method: str,
+        micro_batch_size: Optional[int] = None,
+    ) -> BatchedDataDict[FeaturesOutputSpec]:
+        """Extract pooled, L2-normalized hidden-state features per sequence.
+
+        Backs EBFT's feature-matching reward: runs a no-grad forward with
+        ``output_hidden_states=True`` and pools the requested fractional layers
+        via :func:`nemo_rl.algorithms.ebft.pool_features`.
+
+        Assumes right-padded inputs with no sequence packing, ``tensor_parallel_
+        size == 1`` (hidden states must be unsharded along the hidden dim), and
+        no context parallelism -- the EBFT feature extractor is a frozen,
+        single-GPU model. Causal attention means trailing right-padding does not
+        corrupt the pooled valid-token representations.
+        """
+        if self.enable_seq_packing or self.tp_size > 1 or self.cp_size > 1:
+            raise NotImplementedError(
+                "get_features supports only the unpacked, TP=1, CP=1 path "
+                "(the EBFT feature extractor runs as a single-GPU frozen model); "
+                f"got sequence_packing={self.enable_seq_packing}, "
+                f"tp_size={self.tp_size}, cp_size={self.cp_size}"
+            )
+
+        mbs = micro_batch_size if micro_batch_size is not None else data.size
+        self.model.eval()
+
+        all_features = []
+        with unshard_fsdp2_model(self.model), torch.no_grad():
+            data.to("cuda")
+            for mb in data.make_microbatch_iterator(mbs):
+                input_ids = mb.get("input_ids").cuda()
+                input_lengths = mb.get("input_lengths")
+                batch_size, seq_len = input_ids.shape
+
+                attention_mask = torch.zeros(
+                    (batch_size, seq_len), dtype=torch.bool, device=input_ids.device
+                )
+                for i, length in enumerate(input_lengths):
+                    attention_mask[i, :length] = 1
+                position_ids = torch.arange(
+                    seq_len, device=input_ids.device
+                ).repeat(batch_size, 1)
+
+                with torch.autocast(device_type="cuda", dtype=self.dtype):
+                    outputs = self.model(
+                        input_ids=input_ids,
+                        attention_mask=attention_mask,
+                        position_ids=position_ids,
+                        use_cache=False,
+                        output_hidden_states=True,
+                    )
+
+                hidden_states = tuple(
+                    to_local_if_dtensor(h).to(torch.float32)
+                    for h in outputs.hidden_states
+                )
+                features = pool_features(
+                    hidden_states,
+                    input_lengths.to(hidden_states[0].device),
+                    feature_layers,
+                    embed_method,
+                )
+                all_features.append(features.cpu())
+
+        return BatchedDataDict[FeaturesOutputSpec](
+            {"features": torch.cat(all_features, dim=0)}
+        )
 
     @wrap_with_nvtx_name("dtensor_policy_worker/get_topk_logits")
     def get_topk_logits(

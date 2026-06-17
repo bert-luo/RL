@@ -41,6 +41,7 @@ from nemo_rl.models.generation.interfaces import (
 from nemo_rl.models.policy import PolicyConfig
 from nemo_rl.models.policy.interfaces import (
     ColocatablePolicyInterface,
+    FeaturesOutputSpec,
     LogprobOutputSpec,
     ReferenceLogprobOutputSpec,
     ScoreOutputSpec,
@@ -769,6 +770,257 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
             )
 
         return result
+
+    def get_features(
+        self,
+        data: BatchedDataDict[GenerationDatumSpec],
+        feature_layers: list[float],
+        embed_method: str,
+        micro_batch_size: Optional[int] = None,
+    ) -> BatchedDataDict[FeaturesOutputSpec]:
+        """Extract pooled, L2-normalized hidden-state features per sequence.
+
+        Backs EBFT's feature-matching reward. ``feature_layers`` are fractional
+        transformer depths and ``embed_method`` is the token-pooling strategy;
+        see :mod:`nemo_rl.algorithms.ebft`. ``micro_batch_size`` defaults to the
+        whole (per-DP-shard) batch when ``None``.
+        """
+        assert isinstance(data, BatchedDataDict), (
+            f"data must be a BatchedDataDict, got type: {type(data)}"
+        )
+        assert "input_ids" in data and "input_lengths" in data, (
+            "Missing required input fields"
+        )
+
+        dp_size = self.sharding_annotations.get_axis_size("data_parallel")
+        sharded_data = data.shard_by_batch_size(dp_size, batch_size=None)
+        futures = self.worker_group.run_all_workers_sharded_data(
+            "get_features",
+            data=sharded_data,
+            in_sharded_axes=["data_parallel"],
+            replicate_on_axes=[
+                "context_parallel",
+                "tensor_parallel",
+                "pipeline_parallel",
+            ],
+            output_is_replicated=[
+                "context_parallel",
+                "tensor_parallel",
+                "pipeline_parallel",
+            ],
+            common_kwargs={
+                "feature_layers": feature_layers,
+                "embed_method": embed_method,
+                "micro_batch_size": micro_batch_size,
+            },
+        )
+
+        result: BatchedDataDict[FeaturesOutputSpec] = BatchedDataDict.from_batches(
+            self.worker_group.get_all_worker_results(futures),
+        )
+        if "features" not in result:
+            raise ValueError("Missing required key for FeaturesOutputSpec: features")
+
+        return result
+
+    def generate_strided_blocks(
+        self,
+        data: BatchedDataDict[Any],
+        stride: int,
+        context_length: int,
+        gen_len: int,
+        temperature: float = 0.6,
+        top_p: float = 1.0,
+    ) -> BatchedDataDict[Any]:
+        """Generate all strided blocks for a batch of documents (Option-2 EBFT).
+
+        Dispatches to ``generate_strided_blocks`` on each DP-sharded worker.
+        Requires tp=1, cp=1, packing disabled.  See the worker method for full
+        semantics and return-value layout.
+        """
+        dp_size = self.sharding_annotations.get_axis_size("data_parallel")
+        sharded_data = data.shard_by_batch_size(dp_size, batch_size=None)
+        futures = self.worker_group.run_all_workers_sharded_data(
+            "generate_strided_blocks",
+            data=sharded_data,
+            in_sharded_axes=["data_parallel"],
+            replicate_on_axes=[
+                "context_parallel",
+                "tensor_parallel",
+                "pipeline_parallel",
+            ],
+            output_is_replicated=[
+                "context_parallel",
+                "tensor_parallel",
+                "pipeline_parallel",
+            ],
+            common_kwargs={
+                "stride": stride,
+                "context_length": context_length,
+                "gen_len": gen_len,
+                "temperature": temperature,
+                "top_p": top_p,
+            },
+        )
+        return BatchedDataDict.from_batches(
+            self.worker_group.get_all_worker_results(futures),
+        )
+
+    def get_strided_features(
+        self,
+        data: BatchedDataDict[Any],
+        stride: int,
+        context_length: int,
+        gen_len: int,
+        feature_layers: list[float],
+        embed_method: str,
+    ) -> BatchedDataDict[Any]:
+        """Extract per-block L2-normalized features from a strided full sequence.
+
+        Dispatches to ``get_strided_features`` on each DP-sharded worker.
+        ``data`` must contain ``full_sequences``, ``num_blocks``, and ``prompt_len``
+        as returned by ``generate_strided_blocks``.
+
+        Returns BatchedDataDict with ``features [B, num_blocks, feature_dim]``.
+        """
+        # Scalars (num_blocks, prompt_len) cannot be part of the sharded data dict
+        # because shard_by_batch_size requires all tensors to share the same first
+        # dimension.  Extract them here and forward as common_kwargs.
+        # With dp_size > 1, from_batches stacks identical scalars into [dp_size],
+        # so flatten first to handle both the scalar (1-GPU) and vector (N-GPU) cases.
+        num_blocks = int(data["num_blocks"].flatten()[0].item())
+        prompt_len = int(data["prompt_len"].flatten()[0].item())
+        seq_only = BatchedDataDict({"full_sequences": data["full_sequences"]})
+
+        dp_size = self.sharding_annotations.get_axis_size("data_parallel")
+        sharded_data = seq_only.shard_by_batch_size(dp_size, batch_size=None)
+        futures = self.worker_group.run_all_workers_sharded_data(
+            "get_strided_features",
+            data=sharded_data,
+            in_sharded_axes=["data_parallel"],
+            replicate_on_axes=[
+                "context_parallel",
+                "tensor_parallel",
+                "pipeline_parallel",
+            ],
+            output_is_replicated=[
+                "context_parallel",
+                "tensor_parallel",
+                "pipeline_parallel",
+            ],
+            common_kwargs={
+                "stride": stride,
+                "context_length": context_length,
+                "gen_len": gen_len,
+                "num_blocks": num_blocks,
+                "prompt_len": prompt_len,
+                "feature_layers": feature_layers,
+                "embed_method": embed_method,
+            },
+        )
+        return BatchedDataDict.from_batches(
+            self.worker_group.get_all_worker_results(futures),
+        )
+
+    def get_causal_block_features(
+        self,
+        data: BatchedDataDict[Any],
+        context_length: int,
+        stride: int,
+        gen_len: int,
+        num_blocks: int,
+        feature_layers: list[float],
+        embed_method: str,
+    ) -> BatchedDataDict[Any]:
+        """Extract per-block GT features via causal forward pass on document tokens.
+
+        Dispatches to ``get_causal_block_features`` on each DP-sharded worker.
+        ``data`` must contain ``input_ids [B, prompt_len]`` — the raw document tokens.
+        All layout params (context_length, stride, gen_len, num_blocks) are forwarded
+        as common kwargs; only ``input_ids`` is sharded across DP workers.
+
+        Returns BatchedDataDict with ``features [B, num_blocks, feature_dim]``.
+        """
+        dp_size = self.sharding_annotations.get_axis_size("data_parallel")
+        sharded_data = data.shard_by_batch_size(dp_size, batch_size=None)
+        futures = self.worker_group.run_all_workers_sharded_data(
+            "get_causal_block_features",
+            data=sharded_data,
+            in_sharded_axes=["data_parallel"],
+            replicate_on_axes=[
+                "context_parallel",
+                "tensor_parallel",
+                "pipeline_parallel",
+            ],
+            output_is_replicated=[
+                "context_parallel",
+                "tensor_parallel",
+                "pipeline_parallel",
+            ],
+            common_kwargs={
+                "context_length": context_length,
+                "stride": stride,
+                "gen_len": gen_len,
+                "num_blocks": num_blocks,
+                "feature_layers": feature_layers,
+                "embed_method": embed_method,
+            },
+        )
+        return BatchedDataDict.from_batches(
+            self.worker_group.get_all_worker_results(futures),
+        )
+
+    def train_strided(
+        self,
+        data: BatchedDataDict[Any],
+        stride: int,
+        context_length: int,
+        gen_len: int,
+        whiten_rewards: bool = True,
+    ) -> list[dict[str, Any]]:
+        """Single REINFORCE training step on a strided packed sequence batch.
+
+        Dispatches to ``train_strided`` on each DP-sharded worker.
+        ``data`` must contain ``full_sequences``, ``rewards``, ``num_blocks``, and
+        ``prompt_len`` (``num_blocks``/``prompt_len`` are extracted as scalars and
+        passed as common kwargs so that ``shard_by_batch_size`` only sees the
+        batch-indexed tensors).
+
+        Returns a list of per-worker metric dicts (loss, grad_norm, lr).
+        """
+        num_blocks = int(data["num_blocks"].flatten()[0].item())
+        prompt_len = int(data["prompt_len"].flatten()[0].item())
+        seq_only = BatchedDataDict({
+            "full_sequences": data["full_sequences"],
+            "rewards": data["rewards"],
+        })
+
+        dp_size = self.sharding_annotations.get_axis_size("data_parallel")
+        sharded_data = seq_only.shard_by_batch_size(dp_size, batch_size=None)
+        futures = self.worker_group.run_all_workers_sharded_data(
+            "train_strided",
+            data=sharded_data,
+            in_sharded_axes=["data_parallel"],
+            replicate_on_axes=[
+                "context_parallel",
+                "tensor_parallel",
+                "pipeline_parallel",
+            ],
+            output_is_replicated=[
+                "context_parallel",
+                "tensor_parallel",
+                "pipeline_parallel",
+            ],
+            common_kwargs={
+                "stride": stride,
+                "context_length": context_length,
+                "gen_len": gen_len,
+                "num_blocks": num_blocks,
+                "prompt_len": prompt_len,
+                "whiten_rewards": whiten_rewards,
+            },
+        )
+        return self.worker_group.get_all_worker_results(futures)
 
     def prepare_for_generation(self, *args: Any, **kwargs: Any) -> bool:
         # We don't need to do anything here

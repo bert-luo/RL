@@ -1,0 +1,88 @@
+# EBFT (Energy-Based Fine-Tuning) — structured mode.
+#
+# Structured EBFT is GRPO with the verifier reward replaced by the
+# feature-matching reward, so this config inherits the GRPO exemplar and only
+# overrides: the dataset/processor/env wiring, the EBFT reward env (a frozen
+# feature-extractor Policy), and EBFT-appropriate GRPO/loss knobs (no reference
+# KL; small group size). See docs/design-docs/ebft.md.
+#
+# NOTE: this exemplar is the *structured* mode (full completions via vLLM); it is
+# NOT the paper's parity setup (which is strided — see the strided config).
+defaults: "grpo_math_1B.yaml"
+
+grpo:
+  num_prompts_per_step: 16
+  num_generations_per_prompt: 4   # EBFT group size n (diversity is leave-one-out over these)
+  max_rollout_turns: 1
+
+loss_fn:
+  # EBFT does not regularize toward a reference policy (paper init_kl_coef = 0.0).
+  reference_policy_kl_penalty: 0.0
+
+policy:
+  model_name: "Qwen/Qwen2.5-1.5B"
+  train_global_batch_size: 64     # = num_prompts_per_step * num_generations_per_prompt
+  train_micro_batch_size: 4
+  max_total_sequence_length: 1024
+  generation:
+    max_new_tokens: 512
+    temperature: 0.7
+
+data:
+  train:
+    dataset_name: OpenCodeInstruct
+    split_validation_size: 0.02
+    seed: ${grpo.seed}
+  validation: null
+  default:
+    prompt_file: null             # raw question prompt; no CoT template
+    system_prompt_file: null
+    processor: "opencode_instruct_ebft_processor"
+    env_name: "feature_matching"
+
+env:
+  # Frozen feature-extractor Policy + EBFT reward knobs. Modeled on the
+  # reward_model env (it likewise builds a scoring Policy). tensor_parallel_size
+  # MUST be 1 and sequence_packing MUST be off (get_features requirements).
+  feature_matching:
+    model_name: "Qwen/Qwen2.5-1.5B"   # frozen feature extractor = base model
+    tokenizer:
+      name: ${env.feature_matching.model_name}
+    precision: "bfloat16"
+    batch_size: ${policy.train_micro_batch_size}
+    checkpoint_path: null
+    offload_optimizer_for_logprob: false
+    # Plain causal LM (no value head) — required key for the v1 DTensor worker.
+    reward_model_cfg:
+      enabled: false
+    resources:
+      gpus_per_node: 1
+      num_nodes: 1
+    dtensor_cfg:
+      # get_features is implemented on both v1 and v2 (automodel) workers.
+      _v2: true
+      enabled: true
+      sequence_parallel: false
+      tensor_parallel_size: 1
+      context_parallel_size: 1
+      custom_parallel_plan: null
+      cpu_offload: false
+      activation_checkpointing: false
+    dynamic_batching:
+      enabled: false
+    sequence_packing:
+      enabled: false
+    max_grad_norm: null
+    # EBFT reward knobs (nemo_rl.algorithms.ebft.FeatureMatchingRewardConfig).
+    ebft:
+      feature_model_name: ${env.feature_matching.model_name}
+      num_samples_per_prompt: ${grpo.num_generations_per_prompt}
+      feature_layers: [0.25, 0.5, 0.75]
+      embed_method: last_token
+      use_whitening: false
+      alignment_coef: 1.0
+      diversity_coef: 1.0
+
+cluster:
+  gpus_per_node: 2   # training (colocated vLLM) + 1 GPU for the frozen extractor
+  num_nodes: 1

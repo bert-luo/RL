@@ -96,6 +96,15 @@ class ClippedPGLossConfig(BaseModel, extra="allow"):
     # Dual-clipping value (should be >1 if enabled; usually set to 3 empirically). None to disable.
     ratio_clip_c: Optional[float] = None
 
+    # --- Auxiliary cross-entropy (SFT) term ---
+    # Coefficient γ for an optional cross-entropy term on ground-truth context
+    # tokens, added as γ·L_CE to the policy-gradient loss (EBFT, arXiv 2603.12248).
+    # The CE term is the NLL of the policy over the tokens marked by
+    # ``ce_token_mask`` in the batch (for pretrain-mode strided EBFT these are the
+    # ground-truth document prefix tokens). Reuses the policy logprobs already
+    # computed for the PG loss — no extra forward pass. 0.0 disables it.
+    ce_coef: float = 0.0
+
     # --- KL regularization ---
     reference_policy_kl_penalty: float = 0.01
     # Can be set to k1, k2, k3
@@ -191,6 +200,7 @@ class ClippedPGLossFn(LossFunction):
         self.ratio_clip_min = cfg.ratio_clip_min
         self.ratio_clip_max = cfg.ratio_clip_max
         self.ratio_clip_c = cfg.ratio_clip_c  # set to None to disable dual-clipping
+        self.ce_coef = cfg.ce_coef
         self.reference_policy_kl_penalty = cfg.reference_policy_kl_penalty
         self.reference_policy_kl_type = cfg.reference_policy_kl_type
         self.kl_input_clamp_value = cfg.kl_input_clamp_value
@@ -579,7 +589,30 @@ class ClippedPGLossFn(LossFunction):
                 global_normalization_factor=global_valid_toks,
             )
 
-        loss = actor_loss + kl
+        # Auxiliary cross-entropy (SFT) term on ground-truth context tokens.
+        # γ·L_CE from EBFT (arXiv 2603.12248): NLL of the policy over the tokens
+        # marked by ce_token_mask (the ground-truth document prefix for
+        # pretrain-mode strided windows). Reuses curr_logprobs — no extra forward.
+        # Normalized by the globally all-reduced ce-token count computed the same
+        # way as global_valid_toks, so γ keeps its intended relative weight under
+        # data-parallel / gradient-accumulation microbatching.
+        ce_loss = torch.tensor(0.0, device=curr_logprobs.device)
+        if self.ce_coef != 0 and "ce_token_mask" in data:
+            ce_mask = data["ce_token_mask"][:, 1:] * sample_mask.unsqueeze(-1)
+            # global_valid_ce_toks is stashed as a [B]-broadcast tensor; element
+            # [0] is the global ce-token count (None-safe if absent).
+            global_valid_ce_toks = (
+                data["global_valid_ce_toks"][0]
+                if "global_valid_ce_toks" in data
+                else None
+            )
+            ce_loss = -masked_mean(
+                curr_logprobs,
+                ce_mask,
+                global_normalization_factor=global_valid_ce_toks,
+            )
+
+        loss = actor_loss + kl + self.ce_coef * ce_loss
         with torch.no_grad():
             probs_ratio = masked_mean(
                 ratios.detach(),
@@ -615,6 +648,7 @@ class ClippedPGLossFn(LossFunction):
             loss,
             {
                 "loss": loss.item(),
+                "ce_loss": ce_loss.item(),
                 "probs_ratio": probs_ratio,
                 "probs_ratio_clamped": probs_ratio_clamped,
                 "probs_ratio_min": probs_ratio_min,

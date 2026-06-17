@@ -1848,6 +1848,23 @@ def grpo_train(
                             "sample_mask": repeated_batch["loss_multiplier"],
                         }
                     )
+                    # EBFT cross-entropy auxiliary (loss_fn.ce_coef != 0): mark the
+                    # ground-truth context tokens — valid (non-pad), non-generated
+                    # positions. For pretrain-mode strided windows the prompt prefix
+                    # is ground-truth document text, so NLL over these tokens is the
+                    # γ·L_CE term from the paper. The loss reuses the policy logprobs
+                    # it already computes, so no extra forward pass is needed.
+                    if master_config.loss_fn.ce_coef != 0:
+                        seq_len = train_data["input_ids"].shape[1]
+                        positions = torch.arange(
+                            seq_len, device=input_lengths.device
+                        ).unsqueeze(0)
+                        valid = positions < input_lengths.unsqueeze(1)
+                        is_generated = flat_messages["token_loss_mask"].bool()
+                        train_data["ce_token_mask"] = (valid & ~is_generated).to(
+                            train_data["token_mask"].dtype
+                        )
+
                     # this will be mini-batched inside the policy, so maintain the packed multimodal structure
                     # This is also used to populate part of the downstream logprob calculation data
                     extra_multimodal_data = flat_messages.get_multimodal_dict(

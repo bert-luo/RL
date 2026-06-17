@@ -41,6 +41,12 @@ class ScoreOutputSpec(TypedDict):
     scores: torch.Tensor
 
 
+class FeaturesOutputSpec(TypedDict):
+    """features: pooled, L2-normalized hidden-state features for EBFT."""
+
+    features: torch.Tensor
+
+
 class TopkLogitsOutputSpec(TypedDict):
     """Per-position top-k logits and corresponding global token indices."""
 

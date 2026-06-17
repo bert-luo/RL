@@ -35,6 +35,12 @@ from nemo_automodel.components.training.utils import scale_grads_and_clip_grad_n
 from torch import nn
 from torch.distributed.tensor import DTensor
 
+from nemo_rl.algorithms.ebft import (
+    build_strided_dense_mask_and_positions,
+    num_blocks_for_doc,
+    pool_features,
+    resolve_feature_layers,
+)
 from nemo_rl.algorithms.logits_sampling_utils import TrainingSamplingParams
 from nemo_rl.algorithms.loss.interfaces import LossFunction
 from nemo_rl.data_plane.worker_mixin import TQWorkerMixin
@@ -59,10 +65,12 @@ from nemo_rl.models.automodel.train import (
     aggregate_training_statistics,
     automodel_forward_backward,
     forward_with_post_processing_fn,
+    model_forward,
 )
 from nemo_rl.models.policy import PolicyConfig
 from nemo_rl.models.policy.interfaces import (
     ColocatablePolicyInterface,
+    FeaturesOutputSpec,
     LogprobOutputSpec,
     ScoreOutputSpec,
 )
@@ -677,6 +685,645 @@ class DTensorPolicyWorkerV2Impl(
         )
         return return_data
 
+    @wrap_with_nvtx_name("dtensor_policy_worker_v2/get_features")
+    def get_features(
+        self,
+        data: BatchedDataDict[Any],
+        feature_layers: list[float],
+        embed_method: str,
+        micro_batch_size: Optional[int] = None,
+    ) -> BatchedDataDict[FeaturesOutputSpec]:
+        """Extract pooled, L2-normalized hidden-state features per sequence.
+
+        AutoModel (v2) counterpart of the v1 worker's ``get_features``, backing
+        EBFT's feature-matching reward. Runs a no-grad forward with
+        ``output_hidden_states=True`` and pools the requested fractional layers via
+        :func:`nemo_rl.algorithms.ebft.pool_features`. Requires no sequence
+        packing, ``tensor_parallel_size == 1``, and no context parallelism (the
+        EBFT feature extractor is a frozen, single-GPU model).
+        """
+        if self.enable_seq_packing or self.tp_size > 1 or self.cp_size > 1:
+            raise NotImplementedError(
+                "get_features supports only the unpacked, TP=1, CP=1 path "
+                "(the EBFT feature extractor runs as a single-GPU frozen model); "
+                f"got sequence_packing={self.enable_seq_packing}, "
+                f"tp_size={self.tp_size}, cp_size={self.cp_size}"
+            )
+
+        mbs = micro_batch_size if micro_batch_size is not None else data.size
+        sequence_dim, _ = check_sequence_dim(data)
+        self.model.eval()
+
+        all_features = []
+        with torch.no_grad():
+            data.to("cuda")
+            processed_iterator, iterator_len = get_microbatch_iterator(
+                data,
+                self.cfg,
+                mbs,
+                self.dp_mesh,
+                tokenizer=self.tokenizer,
+                cp_size=self.cp_size,
+            )
+            for batch_idx, processed_mb in enumerate(processed_iterator):
+                if batch_idx >= iterator_len:  # skip dummy padding batches
+                    continue
+                processed_inputs = processed_mb.processed_inputs
+                input_lengths = processed_mb.data_dict.get("input_lengths")
+                with get_train_context(
+                    cp_size=self.cp_size,
+                    cp_mesh=self.cp_mesh,
+                    cp_buffers=processed_inputs.cp_buffers,
+                    sequence_dim=sequence_dim,
+                    dtype=self.dtype,
+                    autocast_enabled=self.autocast_enabled,
+                ):
+                    outputs = model_forward(
+                        self.model,
+                        processed_inputs,
+                        is_reward_model=False,
+                        allow_flash_attn_args=False,
+                        output_hidden_states=True,
+                    )
+                hidden_states = tuple(
+                    to_local_if_dtensor(h).to(torch.float32)
+                    for h in outputs.hidden_states
+                )
+                features = pool_features(
+                    hidden_states,
+                    input_lengths.to(hidden_states[0].device),
+                    feature_layers,
+                    embed_method,
+                )
+                all_features.append(features.cpu())
+
+        return BatchedDataDict[FeaturesOutputSpec](
+            {"features": torch.cat(all_features, dim=0)}
+        )
+
+    @torch.no_grad()
+    @wrap_with_nvtx_name("dtensor_policy_worker_v2/generate_strided_blocks")
+    def generate_strided_blocks(
+        self,
+        data: BatchedDataDict[Any],
+        stride: int,
+        context_length: int,
+        gen_len: int,
+        temperature: float = 0.6,
+        top_p: float = 1.0,
+    ) -> BatchedDataDict[Any]:
+        """Generate all strided blocks for a batch of documents in one packed forward.
+
+        Implements Option-2 block-parallel EBFT generation (Axolotl
+        ``_generate_strided_blocks``).  At each generation step a single forward
+        pass over the growing packed sequence produces logits for all
+        ``num_blocks`` positions simultaneously; sampled tokens are appended and
+        the next step proceeds with the extended sequence.
+
+        The attention mask is the dense 4D additive float mask from
+        :func:`~nemo_rl.algorithms.ebft.build_strided_dense_mask_and_positions`,
+        passed directly to the HF SDPA kernel (bypasses the Automodel wrapper
+        which would overwrite attention_mask/position_ids).
+
+        Requires tp=1, cp=1, and sequence packing disabled (same gate as
+        ``get_features``).
+
+        Args:
+            data: BatchedDataDict with ``input_ids`` ``[B, prompt_len]`` and
+                ``input_lengths`` ``[B]``.  ``prompt_len`` is the full document
+                prefix; all docs in the batch must have the same ``prompt_len``
+                (pad to the max before calling).
+            stride: distance between consecutive block anchors.
+            context_length: position of the first block anchor.
+            gen_len: generation tokens per block (``generate_max_len``).
+            temperature: sampling temperature; 0 → argmax.
+            top_p: nucleus sampling threshold (1.0 disables).
+
+        Returns:
+            BatchedDataDict with:
+              ``full_sequences`` [B, prompt_len + num_blocks * gen_len] — the
+                original prompt concatenated with all generated block tokens
+                interleaved as ``[step0_blk0, step0_blk1, ..., step1_blk0, ...]``.
+              ``num_blocks`` — scalar int (same for every doc in the batch).
+              ``prompt_len`` — scalar int.
+        """
+        if self.enable_seq_packing or self.tp_size > 1 or self.cp_size > 1:
+            raise NotImplementedError(
+                "generate_strided_blocks requires tp=1, cp=1, and packing off; "
+                f"got packing={self.enable_seq_packing}, tp={self.tp_size}, cp={self.cp_size}"
+            )
+
+        data.to("cuda")
+        prompt_ids = data["input_ids"]  # [B, prompt_len]
+        B, prompt_len = prompt_ids.shape
+        device = prompt_ids.device
+
+        num_blocks = num_blocks_for_doc(prompt_len, context_length, stride, gen_len)
+        if num_blocks <= 0:
+            # Document too short — return just the prompt with no generation.
+            # Callers must check num_blocks and zero-grad skip.
+            return BatchedDataDict(
+                {
+                    "full_sequences": prompt_ids.cpu(),
+                    "num_blocks": torch.tensor([0], dtype=torch.long),
+                    "prompt_len": torch.tensor([prompt_len], dtype=torch.long),
+                }
+            )
+
+        full_sequence = prompt_ids.clone()
+        model_dtype = next(self.model.parameters()).dtype
+        self.model.eval()
+
+        for generation_step in range(gen_len):
+            # Build mask for the sequence as it stands (gen_steps = steps done so far)
+            dense_mask, pos_ids = build_strided_dense_mask_and_positions(
+                prompt_len=prompt_len,
+                num_blocks=num_blocks,
+                gen_steps=generation_step,
+                stride=stride,
+                context_length=context_length,
+                device=device,
+                batch_size=B,
+                dtype=model_dtype,
+            )
+
+            # Call the HF model directly — bypassing model_forward/ProcessedInputs
+            # which would overwrite attention_mask (→ 2D all-ones) and position_ids
+            # (→ arange), destroying the strided attention pattern.
+            with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+                output = self.model(
+                    full_sequence,
+                    attention_mask=dense_mask,
+                    position_ids=pos_ids,
+                    return_dict=True,
+                )
+            all_logits = output.logits  # [B, cur_len, vocab]
+
+            # Logit source positions: last context token (step 0) or last gen token
+            logit_positions = []
+            for block_idx in range(num_blocks):
+                if generation_step == 0:
+                    pos = context_length + block_idx * stride - 1
+                else:
+                    pos = prompt_len + (generation_step - 1) * num_blocks + block_idx
+                logit_positions.append(pos)
+
+            position_indices = torch.tensor(logit_positions, device=device)
+            block_logits = all_logits.index_select(1, position_indices)  # [B, num_blocks, vocab]
+
+            # Sample: temperature + top-p then multinomial, or argmax
+            if temperature > 0:
+                block_logits = block_logits / temperature
+                probs = torch.softmax(block_logits, dim=-1)
+                if top_p < 1.0:
+                    sorted_probs, sorted_idx = torch.sort(probs, descending=True, dim=-1)
+                    cumulative = torch.cumsum(sorted_probs, dim=-1)
+                    remove = cumulative > top_p
+                    remove[..., 1:] = remove[..., :-1].clone()
+                    remove[..., 0] = False
+                    mask = torch.zeros_like(probs, dtype=torch.bool)
+                    mask.scatter_(-1, sorted_idx, remove)
+                    probs[mask] = 0.0
+                    probs = probs / probs.sum(dim=-1, keepdim=True)
+                flat_probs = probs.view(-1, probs.shape[-1])
+                sampled = torch.multinomial(flat_probs, 1).squeeze(-1).view(B, num_blocks)
+            else:
+                sampled = torch.argmax(block_logits, dim=-1)  # [B, num_blocks]
+
+            full_sequence = torch.cat([full_sequence, sampled], dim=1)
+
+        return BatchedDataDict(
+            {
+                "full_sequences": full_sequence.cpu(),
+                "num_blocks": torch.tensor([num_blocks], dtype=torch.long),
+                "prompt_len": torch.tensor([prompt_len], dtype=torch.long),
+            }
+        )
+
+    @torch.no_grad()
+    def assert_strided_mask_isolation(
+        self,
+        stride: int = 8,
+        context_length: int = 8,
+        gen_len: int = 2,
+    ) -> dict[str, Any]:
+        """Verify that SDPA honors the 4D strided mask (GPU gating test).
+
+        Constructs two full sequences A and B that are identical except at one
+        position that lies inside block-1's attention range but outside block-0's.
+        Runs the model forward with the strided 4D mask on both.  If the mask is
+        honoured:
+          - logits at the block-0 step-1 source position are IDENTICAL (block 0
+            cannot see block 1's step-0 token)
+          - logits at the block-1 step-1 source position DIFFER (block 1 can see
+            its own step-0 token which was modified)
+
+        Returns ``{"block0_isolated": bool, "block1_changed": bool}``.  The
+        test asserts both are True; if ``block0_isolated`` is False the 4D mask
+        is not being applied and the implementation must switch to flex_attention.
+        """
+        from nemo_rl.algorithms.ebft import build_strided_dense_mask_and_positions
+
+        # Use a small prompt that gives exactly 2 blocks:
+        #   num_blocks = (prompt_len - gen_len - context_length) // stride + 1
+        #   = (24 - 2 - 8) // 8 + 1 = 2
+        prompt_len = 24
+        num_blocks = (prompt_len - gen_len - context_length) // stride + 1
+        assert num_blocks == 2, f"Expected 2 blocks, got {num_blocks}"
+
+        vocab_size = self.model_config.vocab_size
+        device = next(self.model.parameters()).device
+        dtype = next(self.model.parameters()).dtype
+
+        # Build two identical full sequences (length = prompt_len + num_blocks * gen_len)
+        # that differ only at position (prompt_len + 1) = blk1_step0.
+        # Layout: [0..23 prompt][24=blk0_step0][25=blk1_step0][26=blk0_step1][27=blk1_step1]
+        torch.manual_seed(42)
+        base_seq = torch.randint(1, vocab_size - 1, (1, prompt_len + num_blocks * gen_len), device=device)
+        blk1_step0_pos = prompt_len + 0 * num_blocks + 1  # = 25 (gen_step=0, block_idx=1)
+
+        # Sequence layout (num_blocks=2, gen_len=2, prompt_len=24):
+        #   [0..23 prompt][24=blk0_step0][25=blk1_step0][26=blk0_step1][27=blk1_step1]
+        #
+        # Strided mask for position 26 (blk0_step1):
+        #   attends to [0:ctx=8], self(26), predecessor blk0_step0(24)
+        #   does NOT attend to blk1_step0(25)  ← isolation property
+        #
+        # Full-causal for position 26:
+        #   attends to [0..25], so it WOULD see blk1_step0(25)
+        #
+        # Modifying token at position 25 (blk1_step0):
+        #   - logits at position 26 should be IDENTICAL  (isolation confirmed)
+        #   - logits at position 27 should DIFFER (blk1_step1 sees its predecessor at 25)
+
+        seqA = base_seq.clone()
+        seqB = base_seq.clone()
+        original_tok = seqA[0, blk1_step0_pos].item()
+        different_tok = (original_tok + 1) % (vocab_size - 1) + 1  # guaranteed different, non-zero
+        seqB[0, blk1_step0_pos] = different_tok
+
+        # Full mask: gen_steps=gen_len means all gen steps are populated in the sequence
+        mask, pos_ids = build_strided_dense_mask_and_positions(
+            prompt_len=prompt_len,
+            num_blocks=num_blocks,
+            gen_steps=gen_len,
+            stride=stride,
+            context_length=context_length,
+            device=device,
+            batch_size=1,
+            dtype=dtype,
+        )
+
+        self.model.eval()
+        with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+            outA = self.model(seqA, attention_mask=mask, position_ids=pos_ids, return_dict=True)
+            outB = self.model(seqB, attention_mask=mask, position_ids=pos_ids, return_dict=True)
+
+        logitsA = outA.logits.float()  # [1, full_len, vocab]
+        logitsB = outB.logits.float()
+
+        # Position 26 (blk0_step1) should NOT see the change at 25 (strided isolation)
+        blk0_step1_pos = prompt_len + 1 * num_blocks + 0  # = 26
+        blk1_step1_pos = prompt_len + 1 * num_blocks + 1  # = 27
+        blk0_isolated = torch.allclose(
+            logitsA[0, blk0_step1_pos], logitsB[0, blk0_step1_pos], atol=1e-4
+        )
+        # Position 27 (blk1_step1) attends to its predecessor at 25 → must differ
+        blk1_changed = not torch.allclose(
+            logitsA[0, blk1_step1_pos], logitsB[0, blk1_step1_pos], atol=1e-4
+        )
+        return {"block0_isolated": bool(blk0_isolated), "block1_changed": bool(blk1_changed)}
+
+    @torch.no_grad()
+    @wrap_with_nvtx_name("dtensor_policy_worker_v2/get_strided_features")
+    def get_strided_features(
+        self,
+        data: BatchedDataDict[Any],
+        stride: int,
+        context_length: int,
+        gen_len: int,
+        num_blocks: int,
+        prompt_len: int,
+        feature_layers: list[float],
+        embed_method: str,
+    ) -> BatchedDataDict[Any]:
+        """Extract per-block L2-normalized hidden-state features from a strided sequence.
+
+        Takes the ``full_sequences`` from ``generate_strided_blocks`` and runs a
+        single forward pass with the full 4D strided mask to produce one feature
+        vector per (document, block) pair.
+
+        Supported ``embed_method`` values:
+          - ``"last_token"``: hidden state at the last generated token of each block.
+          - ``"mean_pooling"``: mean over all ``gen_len`` generated tokens of each block.
+
+        Args:
+            data: BatchedDataDict with ``full_sequences [B, prompt_len + num_blocks*gen_len]``.
+            stride, context_length, gen_len: strided layout parameters.
+            num_blocks: number of strided blocks (scalar int, same for all docs in batch).
+            prompt_len: prompt length (scalar int, same for all docs in batch).
+            feature_layers: fractional layer depths; see ``resolve_feature_layers``.
+            embed_method: ``"last_token"`` or ``"mean_pooling"``.
+
+        Returns:
+            BatchedDataDict with:
+              ``features [B, num_blocks, feature_dim]`` — L2-normalized per-block
+                feature vectors concatenated across ``feature_layers``.
+        """
+        if self.enable_seq_packing or self.tp_size > 1 or self.cp_size > 1:
+            raise NotImplementedError(
+                "get_strided_features requires tp=1, cp=1, and packing off; "
+                f"got packing={self.enable_seq_packing}, tp={self.tp_size}, cp={self.cp_size}"
+            )
+
+        data.to("cuda")
+        full_sequences = data["full_sequences"]  # [B, prompt_len + num_blocks*gen_len]
+        B, seq_len = full_sequences.shape
+        assert seq_len == prompt_len + num_blocks * gen_len, (
+            f"Sequence length mismatch: got {seq_len}, "
+            f"expected {prompt_len} + {num_blocks} * {gen_len} = {prompt_len + num_blocks * gen_len}"
+        )
+
+        device = full_sequences.device
+        model_dtype = next(self.model.parameters()).dtype
+
+        mask, pos_ids = build_strided_dense_mask_and_positions(
+            prompt_len=prompt_len,
+            num_blocks=num_blocks,
+            gen_steps=gen_len,
+            stride=stride,
+            context_length=context_length,
+            device=device,
+            batch_size=B,
+            dtype=model_dtype,
+        )
+
+        self.model.eval()
+        with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+            output = self.model(
+                full_sequences,
+                attention_mask=mask,
+                position_ids=pos_ids,
+                return_dict=True,
+                output_hidden_states=True,
+            )
+
+        hidden_states = tuple(
+            to_local_if_dtensor(h).to(torch.float32)
+            for h in output.hidden_states
+        )
+        num_transformer_layers = len(hidden_states) - 1
+        layer_indices = resolve_feature_layers(feature_layers, num_transformer_layers)
+
+        # Positions of the gen tokens for each block:
+        # layout [prompt | step0_blk0 step0_blk1 ... | step1_blk0 ... | ...]
+        # token at (step, blk) → prompt_len + step * num_blocks + blk
+        all_block_features = []
+        for blk in range(num_blocks):
+            per_layer = []
+            for layer_idx in layer_indices:
+                layer = hidden_states[layer_idx]  # [B, seq_len, H]
+                if embed_method == "last_token":
+                    pos = prompt_len + (gen_len - 1) * num_blocks + blk
+                    blk_feat = layer[:, pos, :]  # [B, H]
+                else:  # mean_pooling
+                    positions = [
+                        prompt_len + step * num_blocks + blk
+                        for step in range(gen_len)
+                    ]
+                    blk_feat = layer[:, positions, :].mean(dim=1)  # [B, H]
+                # Normalize per layer before concat so each layer contributes
+                # equally to the feature direction regardless of activation magnitude.
+                # Matches the reference critic (Axolotl hidden_state_method=concat).
+                blk_feat = torch.nn.functional.normalize(blk_feat, p=2, dim=-1)
+                per_layer.append(blk_feat)
+            # [B, H * num_feature_layers]
+            all_block_features.append(torch.cat(per_layer, dim=-1))
+
+        # [B, num_blocks, feature_dim]
+        features = torch.stack(all_block_features, dim=1)
+        features = torch.nn.functional.normalize(features, p=2, dim=-1)
+
+        return BatchedDataDict({"features": features.cpu()})
+
+    @wrap_with_nvtx_name("dtensor_policy_worker_v2/get_causal_block_features")
+    def get_causal_block_features(
+        self,
+        data: BatchedDataDict[Any],
+        context_length: int,
+        stride: int,
+        gen_len: int,
+        num_blocks: int,
+        feature_layers: list[float],
+        embed_method: str,
+    ) -> BatchedDataDict[Any]:
+        """Extract per-block features from original document tokens via causal attention.
+
+        Runs a standard causal forward pass on the raw prompt tokens (no custom mask)
+        and extracts hidden states at the anchor positions that correspond to each
+        strided block.  This matches the approach used by OpenRLHF and Axolotl:
+        GT features come from the original document under full causal context rather
+        than from tokens placed in the generated positions under the strided mask.
+
+        For ``embed_method="last_token"``, block k's GT position is:
+            ``context_length + k * stride + (gen_len − 1)``
+        i.e. the last token of a ``gen_len``-wide sliding window starting at
+        ``context_length + k * stride``.
+
+        Args:
+            data: BatchedDataDict with ``input_ids [B, prompt_len]`` — the original
+                document tokens (truncated to ``prompt_len``).
+            context_length: number of prefix tokens before the first anchor.
+            stride: distance between consecutive block anchors.
+            gen_len: tokens per generated block (window size for GT extraction).
+            num_blocks: number of blocks per document.
+            feature_layers: fractional layer depths; see ``resolve_feature_layers``.
+            embed_method: ``"last_token"`` or ``"mean_pooling"``.
+
+        Returns:
+            BatchedDataDict with ``features [B, num_blocks, feature_dim]``.
+        """
+        data.to("cuda")
+        input_ids = data["input_ids"]  # [B, prompt_len]
+        B = input_ids.shape[0]
+
+        device = input_ids.device
+        model_dtype = next(self.model.parameters()).dtype
+
+        self.model.eval()
+        with torch.no_grad(), torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+            output = self.model(
+                input_ids,
+                return_dict=True,
+                output_hidden_states=True,
+            )
+
+        hidden_states = tuple(
+            to_local_if_dtensor(h).to(torch.float32)
+            for h in output.hidden_states
+        )
+        del output  # free activations before per-block extraction
+        num_transformer_layers = len(hidden_states) - 1
+        layer_indices = resolve_feature_layers(feature_layers, num_transformer_layers)
+
+        all_block_features = []
+        for blk in range(num_blocks):
+            per_layer = []
+            for layer_idx in layer_indices:
+                layer = hidden_states[layer_idx]  # [B, prompt_len, H]
+                if embed_method == "last_token":
+                    pos = context_length + blk * stride + (gen_len - 1)
+                    blk_feat = layer[:, pos, :]  # [B, H]
+                else:  # mean_pooling
+                    positions = [
+                        context_length + blk * stride + step
+                        for step in range(gen_len)
+                    ]
+                    blk_feat = layer[:, positions, :].mean(dim=1)  # [B, H]
+                blk_feat = torch.nn.functional.normalize(blk_feat, p=2, dim=-1)
+                per_layer.append(blk_feat)
+            all_block_features.append(torch.cat(per_layer, dim=-1))
+
+        features = torch.stack(all_block_features, dim=1)  # [B, num_blocks, feature_dim]
+        features = torch.nn.functional.normalize(features, p=2, dim=-1)
+
+        return BatchedDataDict({"features": features.cpu()})
+
+    @wrap_with_nvtx_name("dtensor_policy_worker_v2/train_strided")
+    def train_strided(
+        self,
+        data: BatchedDataDict[Any],
+        stride: int,
+        context_length: int,
+        gen_len: int,
+        num_blocks: int,
+        prompt_len: int,
+        whiten_rewards: bool = True,
+    ) -> dict[str, Any]:
+        """Single REINFORCE training step on a strided packed sequence batch.
+
+        Runs one forward + backward pass using the full 4D strided attention mask.
+        The per-block sum of log-probs is weighted by the (optionally whitened) reward
+        for that block, producing a standard REINFORCE policy gradient loss.
+
+        Log-prob source positions match the generation convention:
+          - step 0, block b: logit at ``context_length + b * stride - 1``
+          - step > 0, block b: logit at ``prompt_len + (step - 1) * num_blocks + b``
+        These are the exact positions sampled from during generation.
+
+        Requires tp=1, cp=1, packing disabled.  Expects the model to be in
+        training mode (call ``prepare_for_training()`` before, and
+        ``prepare_for_lp_inference()`` / ``finish_training()`` after).
+
+        Args:
+            data: BatchedDataDict with:
+                ``full_sequences [B, prompt_len + num_blocks * gen_len]``
+                ``rewards [B, num_blocks]``
+            stride, context_length, gen_len: strided layout parameters.
+            num_blocks, prompt_len: scalars matching the generation call.
+            whiten_rewards: z-score normalize rewards before computing loss.
+
+        Returns:
+            dict with ``loss`` (float), ``grad_norm`` (float), ``lr`` (float).
+        """
+        if self.enable_seq_packing or self.tp_size > 1 or self.cp_size > 1:
+            raise NotImplementedError(
+                "train_strided requires tp=1, cp=1, and packing off; "
+                f"got packing={self.enable_seq_packing}, tp={self.tp_size}, cp={self.cp_size}"
+            )
+
+        data.to("cuda")
+        full_sequences = data["full_sequences"]  # [B, S]
+        rewards = data["rewards"].float()        # [B, num_blocks]
+        B, seq_len = full_sequences.shape
+        device = full_sequences.device
+        model_dtype = next(self.model.parameters()).dtype
+
+        assert seq_len == prompt_len + num_blocks * gen_len
+
+        mask, pos_ids = build_strided_dense_mask_and_positions(
+            prompt_len=prompt_len,
+            num_blocks=num_blocks,
+            gen_steps=gen_len,
+            stride=stride,
+            context_length=context_length,
+            device=device,
+            batch_size=B,
+            dtype=model_dtype,
+        )
+
+        self.model.train()
+        self.optimizer.zero_grad()
+
+        with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+            output = self.model(
+                full_sequences,
+                attention_mask=mask,
+                position_ids=pos_ids,
+                return_dict=True,
+            )
+        logits = output.logits.float()  # [B, S, V]
+
+        # Build source and target position index tensors.
+        # source_pos[step*num_blocks + blk] = logit position for generating token (step, blk)
+        # target_pos[step*num_blocks + blk] = position in full_sequences of that generated token
+        src_list, tgt_list = [], []
+        for step in range(gen_len):
+            for blk in range(num_blocks):
+                if step == 0:
+                    src = context_length + blk * stride - 1
+                else:
+                    src = prompt_len + (step - 1) * num_blocks + blk
+                tgt = prompt_len + step * num_blocks + blk
+                src_list.append(src)
+                tgt_list.append(tgt)
+
+        src_idx = torch.tensor(src_list, device=device)  # [G]
+        tgt_idx = torch.tensor(tgt_list, device=device)  # [G]
+        G = len(src_list)  # gen_len * num_blocks
+
+        src_logits = logits.index_select(1, src_idx)          # [B, G, V]
+        targets = full_sequences.index_select(1, tgt_idx)     # [B, G]
+
+        log_probs = torch.log_softmax(src_logits, dim=-1)
+        tok_lp = log_probs.gather(2, targets.unsqueeze(-1)).squeeze(-1)  # [B, G]
+
+        # reshape to [B, gen_len, num_blocks] then sum over gen_len → [B, num_blocks]
+        per_block_lp = tok_lp.view(B, gen_len, num_blocks).sum(dim=1)  # [B, num_blocks]
+
+        if whiten_rewards:
+            mean_r = rewards.mean()
+            std_r = rewards.std()
+            rewards = (rewards - mean_r) / (std_r + 1e-8)
+
+        loss = -(rewards * per_block_lp).mean()
+        loss.backward()
+
+        grad_norm = scale_grads_and_clip_grad_norm(
+            self.max_grad_norm,
+            [self.model],
+            norm_type=2.0,
+            pp_enabled=False,
+            device_mesh=self.device_mesh,
+            moe_mesh=self.moe_mesh,
+            ep_axis_name="ep"
+            if self.moe_mesh is not None and "ep" in self.moe_mesh.mesh_dim_names
+            else None,
+            pp_axis_name=None,
+            foreach=True,
+            num_label_tokens=1,
+            dp_group_size=self.dp_size * self.cp_size,
+        )
+        self.optimizer.step()
+        self.optimizer.zero_grad()
+        self.scheduler.step()
+
+        return {
+            "loss": loss.detach().cpu().item(),
+            "grad_norm": float(grad_norm) if grad_norm is not None else 0.0,
+            "lr": self.optimizer.param_groups[0]["lr"],
+        }
+
     @wrap_with_nvtx_name("dtensor_policy_worker_v2/get_topk_logits")
     def get_topk_logits(
         self,
@@ -1166,4 +1813,8 @@ class DTensorPolicyWorkerV2Impl(
     runtime_env=get_runtime_env_for_policy_worker("dtensor_policy_worker_v2")
 )  # pragma: no cover
 class DTensorPolicyWorkerV2(DTensorPolicyWorkerV2Impl):
-    pass
+    def ping_strided(self) -> str:
+        """Minimal probe: confirms the new code version is running."""
+        import sys
+
+        return f"generate_strided_blocks={'generate_strided_blocks' in dir(self)} pythonpath={[p for p in sys.path if 'workspace' in p or 'nemo' in p][:3]}"

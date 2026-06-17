@@ -513,6 +513,65 @@ def test_clipped_pg_loss_ppo_clipping():
     torch.testing.assert_close(actual_loss, expected_loss)
 
 
+def test_clipped_pg_loss_ce_coef():
+    """The EBFT ce_coef term adds γ·NLL over the ground-truth context tokens.
+
+    With advantages=0 and no KL, the actor loss is 0, so the total loss is exactly
+    ce_coef * (mean NLL over ce_token_mask positions). We construct curr_logprobs
+    so the single context token has logprob -2.0 and check the loss equals
+    ce_coef * 2.0, and that ce_coef=0 disables the term entirely.
+    """
+    if not torch.cuda.is_available():
+        pytest.skip("No GPU available")
+
+    device = "cuda"
+    data, batch_size, seq_len, vocab_size = _setup_clipped_pg_test_data(device=device)
+
+    # token_mask marks generated tokens (positions 2,3); context = positions 0,1.
+    data["token_mask"] = torch.tensor([[0, 0, 1, 1]], dtype=torch.int64, device=device)
+    # advantages all zero -> actor loss contributes nothing.
+    data["advantages"] = torch.zeros((batch_size, seq_len), device=device)
+    # ce_token_mask marks valid, non-generated (context) tokens.
+    data["ce_token_mask"] = torch.tensor(
+        [[1, 1, 0, 0]], dtype=torch.int64, device=device
+    )
+    # Single ce token survives the [:, 1:] shift (position 1) -> global count = 1.
+    data["global_valid_ce_toks"] = torch.tensor([1.0], device=device)
+
+    # curr logprobs: -2.0 at the context position (idx 0 of the shifted tensor),
+    # arbitrary at the generated positions (idx 1,2; zeroed out by advantages=0).
+    target_curr_lp = torch.tensor([[-2.0, -1.0, -1.0]], device=device)
+    dummy_logits = _create_exact_logits(
+        target_curr_lp, data["input_ids"], batch_size, seq_len, vocab_size, device
+    )
+
+    cfg = ClippedPGLossConfig(reference_policy_kl_penalty=0.0, ce_coef=0.5)
+    loss_fn = ClippedPGLossFn(cfg)
+    loss_input, data = prepare_loss_input(dummy_logits, data, loss_fn)
+    loss, metrics = loss_fn(
+        data=data,
+        global_valid_seqs=torch.sum(data["sample_mask"]),
+        global_valid_toks=torch.sum(data["sample_mask"].unsqueeze(-1) * data["token_mask"]),
+        **loss_input,
+    )
+    # ce_loss = -(-2.0)/1 = 2.0 ; total = 0.5 * 2.0 = 1.0
+    torch.testing.assert_close(metrics["ce_loss"], 2.0)
+    torch.testing.assert_close(loss.cpu(), torch.tensor(1.0))
+
+    # ce_coef=0 disables the term even with ce_token_mask present -> loss == 0.
+    cfg0 = ClippedPGLossConfig(reference_policy_kl_penalty=0.0, ce_coef=0.0)
+    loss_fn0 = ClippedPGLossFn(cfg0)
+    loss_input0, data = prepare_loss_input(dummy_logits, data, loss_fn0)
+    loss0, metrics0 = loss_fn0(
+        data=data,
+        global_valid_seqs=torch.sum(data["sample_mask"]),
+        global_valid_toks=torch.sum(data["sample_mask"].unsqueeze(-1) * data["token_mask"]),
+        **loss_input0,
+    )
+    torch.testing.assert_close(metrics0["ce_loss"], 0.0)
+    torch.testing.assert_close(loss0.cpu(), torch.tensor(0.0))
+
+
 # Simplified REINFORCE Test using original Loss
 def test_clipped_pg_loss_reinforce_mode():
     """Tests REINFORCE mode calculations directly."""

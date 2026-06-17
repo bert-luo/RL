@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import contextlib
+import math
 import os
 import tempfile
 from unittest.mock import MagicMock, Mock, patch
@@ -489,6 +490,220 @@ def test_dtensor_v2_mixed_precision_training_and_logprobs(
         assert worker_info is not None, "Should get worker info"
     finally:
         policy.shutdown()
+
+
+@pytest.mark.hf_gated
+@pytest.mark.automodel
+@pytest.mark.timeout(360)
+@pytest.mark.skipif(not NEMO_AUTOMODEL_AVAILABLE, reason="nemo_automodel not available")
+class TestStridedGeneration:
+    """GPU tests for Option-2 block-parallel EBFT generation (generate_strided_blocks)."""
+
+    @pytest.fixture(scope="class")
+    def single_gpu_cluster(self):
+        cluster = RayVirtualCluster(
+            name="test_strided",
+            bundle_ct_per_node_list=[1],
+            use_gpus=True,
+            num_gpus_per_node=1,
+            max_colocated_worker_groups=1,
+        )
+        yield cluster
+        cluster.shutdown()
+
+    @pytest.fixture(scope="class")
+    def policy(self, tiny_qwen2_model_path, single_gpu_cluster):
+        from nemo_rl.models.generation import configure_generation_config
+
+        config = create_test_config(
+            tiny_qwen2_model_path,
+            tp=1,
+            cp=1,
+            dtensor_v2=True,
+            precision="bfloat16",
+        )
+        tokenizer = get_tokenizer(config["tokenizer"])
+        config["generation"] = configure_generation_config(
+            config["generation"], tokenizer
+        )
+        p = Policy(
+            cluster=single_gpu_cluster,
+            config=config,
+            tokenizer=tokenizer,
+            init_reference_model=False,
+        )
+        p.prepare_for_lp_inference()
+        yield p
+        p.shutdown()
+
+    def test_ping_strided_and_debug(self, policy):
+        """Confirm new code version is loaded and generate_strided_blocks is visible."""
+        import ray
+
+        futures = policy.worker_group.run_all_workers_single_data("ping_strided")
+        results = ray.get(futures)
+        for r in results:
+            print(f"PING_RESULT: {r}", flush=True)
+            assert "generate_strided_blocks=True" in r, (
+                f"Worker does not have generate_strided_blocks in new code! Got: {r}"
+            )
+        # Also verify via run_all_workers_single_data dispatch
+        stride, ctx, gen_len = 8, 8, 2
+        prompt_len = 24
+        B = 2
+        input_ids = torch.randint(1, 1000, (B, prompt_len))
+        input_lengths = torch.full((B,), prompt_len, dtype=torch.int32)
+        data = BatchedDataDict({"input_ids": input_ids, "input_lengths": input_lengths})
+        futures2 = policy.worker_group.run_all_workers_single_data(
+            "generate_strided_blocks",
+            data=data,
+            stride=stride,
+            context_length=ctx,
+            gen_len=gen_len,
+            temperature=0.0,
+        )
+        results2 = ray.get(futures2)
+        print(f"SINGLE_DATA_RESULT: {results2}", flush=True)
+
+    def test_generate_strided_blocks_output_shape(self, policy):
+        """generate_strided_blocks returns the correct shape and finite values."""
+        stride, ctx, gen_len = 8, 8, 2
+        prompt_len = 24  # gives num_blocks=2
+        B = 2
+        input_ids = torch.randint(1, 1000, (B, prompt_len))
+        input_lengths = torch.full((B,), prompt_len, dtype=torch.int32)
+        data = BatchedDataDict({"input_ids": input_ids, "input_lengths": input_lengths})
+
+        result = policy.generate_strided_blocks(
+            data, stride=stride, context_length=ctx, gen_len=gen_len, temperature=0.0
+        )
+
+        full_seqs = result["full_sequences"]
+        num_blocks = result["num_blocks"].item()
+        expected_len = prompt_len + num_blocks * gen_len
+        assert full_seqs.shape == (B, expected_len), (
+            f"Expected ({B}, {expected_len}), got {full_seqs.shape}"
+        )
+        assert num_blocks > 0
+        assert torch.isfinite(full_seqs.float()).all()
+
+    def test_generate_strided_blocks_short_doc_guard(self, policy):
+        """A document too short for any block returns num_blocks=0 gracefully."""
+        stride, ctx, gen_len = 8, 8, 4
+        # prompt_len=10 → num_blocks = (10-4-8)//8 + 1 = -2//8+1 = 0
+        prompt_len = 10
+        input_ids = torch.randint(1, 1000, (1, prompt_len))
+        data = BatchedDataDict({
+            "input_ids": input_ids,
+            "input_lengths": torch.tensor([prompt_len], dtype=torch.int32),
+        })
+        result = policy.generate_strided_blocks(
+            data, stride=stride, context_length=ctx, gen_len=gen_len
+        )
+        assert result["num_blocks"].item() == 0
+
+    def test_strided_mask_isolation(self, policy):
+        """SDPA honors the 4D strided mask: block 0 cannot see block 1's tokens.
+
+        This is the gating test from the plan.  If it fails, the implementation
+        must switch to flex_attention before proceeding to train_strided.
+        """
+        import ray
+
+        futures = policy.worker_group.run_all_workers_single_data(
+            "assert_strided_mask_isolation",
+            stride=8,
+            context_length=8,
+            gen_len=2,
+        )
+        results = ray.get(futures)
+        for r in results:
+            if r is None:
+                continue
+            assert r["block0_isolated"], (
+                "SDPA is NOT honoring the 4D strided mask: block 0 logits changed "
+                "when block 1's step-0 token was modified. "
+                "Pivot to flex_attention — see plan risk item 1."
+            )
+            assert r["block1_changed"], (
+                "Block 1 logits did not change despite modifying its predecessor token "
+                "(sanity check failure — the test setup may be wrong)."
+            )
+
+    def test_get_strided_features_shape_and_norm(self, policy):
+        """get_strided_features returns the correct shape and L2-normalized vectors."""
+        stride, ctx, gen_len = 8, 8, 2
+        prompt_len = 24  # num_blocks = (24-2-8)//8+1 = 2
+        B = 2
+        input_ids = torch.randint(1, 1000, (B, prompt_len))
+        input_lengths = torch.full((B,), prompt_len, dtype=torch.int32)
+        data = BatchedDataDict({"input_ids": input_ids, "input_lengths": input_lengths})
+
+        gen_out = policy.generate_strided_blocks(
+            data, stride=stride, context_length=ctx, gen_len=gen_len, temperature=0.0
+        )
+        num_blocks = gen_out["num_blocks"].item()
+        assert num_blocks > 0
+
+        for embed_method in ("last_token", "mean_pooling"):
+            feat_out = policy.get_strided_features(
+                gen_out,
+                stride=stride,
+                context_length=ctx,
+                gen_len=gen_len,
+                feature_layers=[0.5, 1.0],
+                embed_method=embed_method,
+            )
+            features = feat_out["features"]
+            assert features.shape == (B, num_blocks, features.shape[-1]), (
+                f"[{embed_method}] Expected ({B}, {num_blocks}, *), got {features.shape}"
+            )
+            norms = features.norm(dim=-1)
+            assert torch.allclose(norms, torch.ones_like(norms), atol=1e-5), (
+                f"[{embed_method}] Features are not L2-normalized; norms={norms}"
+            )
+
+    def test_train_strided_metrics(self, policy):
+        """train_strided returns finite loss/grad_norm/lr and does not crash."""
+        stride, ctx, gen_len = 8, 8, 2
+        prompt_len = 24  # num_blocks = 2
+        B = 2
+        input_ids = torch.randint(1, 1000, (B, prompt_len))
+        input_lengths = torch.full((B,), prompt_len, dtype=torch.int32)
+        data = BatchedDataDict({"input_ids": input_ids, "input_lengths": input_lengths})
+
+        gen_out = policy.generate_strided_blocks(
+            data, stride=stride, context_length=ctx, gen_len=gen_len, temperature=0.0
+        )
+        num_blocks = gen_out["num_blocks"].item()
+        assert num_blocks > 0
+
+        # Synthetic rewards: one per (doc, block)
+        rewards = torch.randn(B, num_blocks)
+        train_data = BatchedDataDict({
+            "full_sequences": gen_out["full_sequences"],
+            "rewards": rewards,
+            "num_blocks": gen_out["num_blocks"],
+            "prompt_len": gen_out["prompt_len"],
+        })
+
+        policy.prepare_for_training()
+        try:
+            metrics_list = policy.train_strided(
+                train_data,
+                stride=stride,
+                context_length=ctx,
+                gen_len=gen_len,
+                whiten_rewards=True,
+            )
+        finally:
+            policy.prepare_for_lp_inference()
+
+        assert metrics_list, "Expected at least one metrics dict"
+        for m in metrics_list:
+            assert math.isfinite(m["loss"]), f"loss is not finite: {m['loss']}"
+            assert math.isfinite(m["grad_norm"]), f"grad_norm not finite: {m['grad_norm']}"
+            assert m["lr"] > 0, f"lr not positive: {m['lr']}"
 
 
 @pytest.mark.automodel

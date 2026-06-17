@@ -1,0 +1,126 @@
+# Option-2 block-parallel strided EBFT.
+#
+# All defaults match the paper §7 parity configuration:
+# Qwen2.5-1.5B / OpenCodeInstruct / stride=8 / ctx=8 / gen=8.
+#
+# Run:
+#   uv run python examples/run_ebft_strided.py
+#   uv run python examples/run_ebft_strided.py policy.model_name=Qwen/Qwen2.5-1.5B
+#   uv run python examples/run_ebft_strided.py ebft_strided.max_steps=5  # quick test
+
+ebft_strided:
+  # ---- strided layout ----
+  stride: 8
+  context_length: 8
+  gen_len: 8
+  # prompt_len determines how many blocks: num_blocks = (prompt_len-gen_len-ctx)//stride+1
+  # 200 tokens → 24 blocks with the above defaults
+  prompt_len: 200
+
+  # ---- sampling ----
+  n_samples_per_prompt: 4    # completions per document; diversity uses leave-one-out
+  temperature: 0.6
+  top_p: 1.0
+
+  # ---- feature extraction ----
+  # 3 fractional layer depths, matching axolotl parity config (§7)
+  feature_layers: [0.25, 0.5, 0.75]
+  embed_method: last_token      # "last_token" or "mean_pooling"
+
+  # ---- reward ----
+  alignment_coef: 1.0
+  diversity_coef: 0.5
+  use_whitening: true
+
+  # ---- training ----
+  # 2 epochs on sjelassi/opencode-instruct_100k_200tok (100k docs / doc_batch 16 = 6250 steps/epoch)
+  max_steps: 12500
+  log_every: 10
+  save_every: 500
+
+data:
+  dataset_name: sjelassi/opencode-instruct_100k_200tok
+  split: "train"
+  max_docs: null   # null = load all; set to e.g. 500 for quick smoke
+
+policy:
+  model_name: "Qwen/Qwen2.5-1.5B"
+  tokenizer:
+    name: ${policy.model_name}
+  generation_batch_size: 1
+  # §7 parity: global batch 64 = 16 docs × 4 samples; matches axolotl micro_batch=1 × accum=16 × 1GPU
+  train_global_batch_size: 64
+  train_micro_batch_size: 4
+  logprob_batch_size: 4
+  learning_rate: 1.0e-6
+  precision: bfloat16
+  max_grad_norm: 1.0
+  offload_optimizer_for_logprob: false
+  generation:
+    backend: hf
+    temperature: ${ebft_strided.temperature}
+    top_p: ${ebft_strided.top_p}
+    top_k: null
+    max_new_tokens: 32
+    stop_token_ids: null
+    stop_strings: null
+    colocated:
+      enabled: true
+      resources:
+        gpus_per_node: null
+        num_nodes: null
+  dtensor_cfg:
+    _v2: true
+    enabled: true
+    cpu_offload: false
+    sequence_parallel: false
+    activation_checkpointing: false
+    tensor_parallel_size: 1
+    context_parallel_size: 1
+    custom_parallel_plan: null
+  dynamic_batching:
+    enabled: false
+    train_mb_tokens: 4096
+    logprob_mb_tokens: 4096
+    sequence_length_round: 4
+  sequence_packing:
+    enabled: false
+    train_mb_tokens: 4096
+  optimizer:
+    name: torch.optim.AdamW
+    kwargs:
+      lr: 1.0e-6
+      weight_decay: 0.01
+      betas: [0.9, 0.999]
+      eps: 1.0e-8
+      foreach: false
+      fused: false
+  # Constant schedule with 3% linear warmup: matches axolotl constant_with_warmup / warmup_ratio=0.03.
+  # LinearLR stays at end_factor after total_iters, giving constant lr from step 375 onward.
+  scheduler:
+    name: torch.optim.lr_scheduler.LinearLR
+    kwargs:
+      start_factor: 0.01
+      end_factor: 1.0
+      total_iters: 375    # 3% × 12500 steps
+
+logger:
+  log_dir: "experiments/ebft_strided_parity"
+  wandb_enabled: true
+  swanlab_enabled: false
+  tensorboard_enabled: false
+  mlflow_enabled: false
+  monitor_gpus: false
+  wandb:
+    project: ebft_strided
+    name: null    # auto-generated from timestamp
+    tags: []
+
+checkpointing:
+  enabled: true
+  checkpoint_dir: "${logger.log_dir}/checkpoints"
+  save_period: ${ebft_strided.save_every}
+
+cluster:
+  gpus_per_node: 8
+  num_nodes: 1

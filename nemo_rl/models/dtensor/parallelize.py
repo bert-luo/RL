@@ -43,6 +43,15 @@ from transformers.models.gemma3.modeling_gemma3 import (
     Gemma3ForCausalLM,
     Gemma3ForConditionalGeneration,
 )
+
+# gemma4 is only present in newer transformers (>=5.8). Import defensively so
+# this module still loads in venvs whose transformers predates gemma4.
+try:
+    from transformers.models.gemma4.modeling_gemma4 import (
+        Gemma4ForConditionalGeneration,
+    )
+except ImportError:  # pragma: no cover - depends on transformers version
+    Gemma4ForConditionalGeneration = None
 from transformers.models.llama.modeling_llama import LlamaForCausalLM
 from transformers.models.llama4.modeling_llama4 import Llama4ForConditionalGeneration
 from transformers.models.llava.modeling_llava import LlavaForConditionalGeneration
@@ -581,6 +590,19 @@ def _parallelize_model(
 
     # Handle different model structures
     if model_cls == Gemma3ForConditionalGeneration:
+        layers: torch.nn.ModuleList = model.model.language_model.layers  # type: ignore
+        num_attention_heads = model.config.text_config.num_attention_heads
+        num_key_value_heads = model.config.text_config.num_key_value_heads
+
+    elif (
+        Gemma4ForConditionalGeneration is not None
+        and model_cls == Gemma4ForConditionalGeneration
+    ):
+        # gemma4 (e.g. E2B/E4B) is an omni model: Gemma4ForConditionalGeneration
+        # -> .model (Gemma4Model) -> .language_model (Gemma4TextModel) -> .layers.
+        # Only the text decoder layers are sharded/wrapped for FSDP; vision/audio
+        # towers are left replicated. TP-plan (head counts) is only consulted when
+        # tp_mesh.size() > 1; text_config carries the head counts.
         layers: torch.nn.ModuleList = model.model.language_model.layers  # type: ignore
         num_attention_heads = model.config.text_config.num_attention_heads
         num_key_value_heads = model.config.text_config.num_key_value_heads

@@ -332,9 +332,32 @@ def process_global_batch(
             batch["token_mask"][:, 1:] * batch["sample_mask"].unsqueeze(-1)
         )
 
-    to_reduce = torch.tensor([local_valid_seqs, local_valid_toks]).cuda()
+    # EBFT cross-entropy term (loss_fn.ce_coef): normalize the CE term by the
+    # globally all-reduced count of ground-truth context tokens, computed the
+    # same way as global_valid_toks so γ keeps its intended weight under DP.
+    if "ce_token_mask" in batch:
+        local_valid_ce_toks = torch.sum(
+            batch["ce_token_mask"][:, 1:] * batch["sample_mask"].unsqueeze(-1)
+        )
+    else:
+        local_valid_ce_toks = torch.tensor(0.0)
+
+    to_reduce = torch.tensor(
+        [local_valid_seqs, local_valid_toks, local_valid_ce_toks]
+    ).cuda()
     torch.distributed.all_reduce(to_reduce, group=dp_group)
-    global_valid_seqs, global_valid_toks = to_reduce[0], to_reduce[1]
+    global_valid_seqs, global_valid_toks, global_valid_ce_toks = (
+        to_reduce[0],
+        to_reduce[1],
+        to_reduce[2],
+    )
+    if "ce_token_mask" in batch:
+        # Stash the global ce-token count as a [B]-broadcast tensor (not a scalar)
+        # so it survives microbatch slicing the same way sample_mask does; the
+        # loss reads element [0]. This keeps the loss-fn signature unchanged.
+        batch["global_valid_ce_toks"] = global_valid_ce_toks.reshape(1).expand(
+            batch["sample_mask"].shape[0]
+        )
 
     if hasattr(loss_fn, "loss_type") and loss_fn.loss_type == LossType.TOKEN_LEVEL:
         assert "token_mask" in batch, (

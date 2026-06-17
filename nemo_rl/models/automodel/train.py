@@ -67,6 +67,7 @@ def model_forward(
     processed_inputs: ProcessedInputs,
     is_reward_model: bool = False,
     allow_flash_attn_args: bool = True,
+    output_hidden_states: bool = False,
 ) -> torch.Tensor:
     """Perform a single forward pass through the model.
 
@@ -75,9 +76,11 @@ def model_forward(
         processed_inputs: ProcessedInputs containing all tensors for forward pass
         is_reward_model: Whether this is a reward model
         allow_flash_attn_args: Whether to pass flash_attn_kwargs to model
+        output_hidden_states: If True, request intermediate hidden states on the
+            model outputs (used by EBFT feature extraction). Off by default.
 
     Returns:
-        torch.Tensor: Output tensor from the model (logits)
+        The model outputs object (callers extract logits and/or hidden states).
     """
     model_args = dict(
         input_ids=processed_inputs.input_ids,
@@ -85,6 +88,8 @@ def model_forward(
         position_ids=processed_inputs.position_ids,
         use_cache=False,
     )
+    if output_hidden_states:
+        model_args["output_hidden_states"] = True
 
     # Add flash attention kwargs if applicable
     if processed_inputs.has_flash_attention:

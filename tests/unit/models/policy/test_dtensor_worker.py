@@ -504,6 +504,75 @@ class TestSingleGPUCluster:
         finally:
             policy.shutdown()
 
+    @pytest.mark.timeout(360)
+    @pytest.mark.parametrize(
+        "use_v2", [pytest.param(True, marks=pytest.mark.automodel), False]
+    )
+    def test_dtensor_single_gpu_get_features(
+        self, use_v2, single_gpu_cluster, tiny_llama_model_path
+    ):
+        """EBFT feature extraction: pooled, L2-normalized hidden-state features."""
+        config = create_test_config(
+            tiny_llama_model_path,
+            tp=1,
+            cp=1,
+            sp=False,
+            cpu_offload=False,
+            activation_checkpointing=False,
+            dtensor_v2=use_v2,
+        )
+        tokenizer = get_tokenizer(config["tokenizer"])
+        config["generation"] = configure_generation_config(
+            config["generation"], tokenizer
+        )
+
+        policy = Policy(
+            cluster=single_gpu_cluster,
+            config=config,
+            tokenizer=tokenizer,
+            init_reference_model=False,
+        )
+
+        try:
+            data = create_test_batch(mode="logprob")
+            batch_size = data["input_ids"].shape[0]
+            policy.prepare_for_lp_inference()
+
+            # Single layer, last-token pooling: [B, H], rows unit-normalized.
+            single = policy.get_features(
+                data, feature_layers=[1.0], embed_method="last_token"
+            )["features"]
+            assert single.shape[0] == batch_size
+            assert not torch.isnan(single).any()
+            torch.testing.assert_close(
+                torch.linalg.norm(single, dim=-1),
+                torch.ones(batch_size),
+                atol=1e-3,
+                rtol=0,
+            )
+
+            # Concatenating two layers doubles the feature dim.
+            concat = policy.get_features(
+                data, feature_layers=[0.5, 1.0], embed_method="last_token"
+            )["features"]
+            assert concat.shape == (batch_size, single.shape[1] * 2)
+
+            # mean_pooling is also valid and produces finite, unit-norm features.
+            mean = policy.get_features(
+                data, feature_layers=[1.0], embed_method="mean_pooling"
+            )["features"]
+            assert mean.shape == single.shape
+            assert torch.isfinite(mean).all()
+            torch.testing.assert_close(
+                torch.linalg.norm(mean, dim=-1),
+                torch.ones(batch_size),
+                atol=1e-3,
+                rtol=0,
+            )
+
+        finally:
+            policy.shutdown()
+
 
 @pytest.mark.hf_gated
 class TestTwoGPUCluster:

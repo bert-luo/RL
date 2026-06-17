@@ -137,6 +137,52 @@ def helpsteer3_data_processor(
     return output
 
 
+def opencode_instruct_ebft_processor(
+    datum_dict: dict[str, Any],
+    task_data_spec: TaskDataSpec,
+    tokenizer: TokenizerType,
+    max_seq_length: int,
+    idx: int,
+) -> DatumSpec:
+    """Process an OpenCodeInstruct datum for EBFT (structured mode).
+
+    Expects ``sjelassi/opencode-instruct_100k_200tok`` columns ``question`` and
+    ``answer``. The ``message_log`` is just the prompt (the model generates the
+    completion), and the reference ``answer`` is routed to ``extra_env_info`` so
+    :class:`~nemo_rl.environments.feature_matching_environment.FeatureMatchingEnvironment`
+    can extract its features. EBFT never trains on the answer tokens directly, so
+    it is metadata rather than a label.
+    """
+    prompt = [{"role": "user", "content": datum_dict["question"]}]
+    message_log = get_formatted_message_log(
+        prompt,
+        tokenizer,
+        task_data_spec,
+        add_bos_token=True,
+        add_eos_token=False,
+        add_generation_prompt=True,
+    )
+
+    length = sum(len(m["token_ids"]) for m in message_log)
+    loss_multiplier = 1.0
+    if length >= max_seq_length:
+        for message in message_log:
+            message["token_ids"] = message["token_ids"][
+                : min(4, max_seq_length // len(message_log))
+            ]
+        loss_multiplier = 0.0
+
+    output: DatumSpec = {
+        "message_log": message_log,
+        "length": length,
+        "extra_env_info": {"ground_truth_text": datum_dict["answer"]},
+        "loss_multiplier": loss_multiplier,
+        "idx": idx,
+        "task_name": "feature_matching",
+    }
+    return output
+
+
 def sft_processor(
     datum_dict: dict[str, Any],
     task_data_spec: TaskDataSpec,
@@ -721,6 +767,7 @@ PROCESSOR_REGISTRY: Dict[str, TaskDataProcessFnCallable] = cast(
         "math_data_processor": math_data_processor,
         "math_hf_data_processor": math_hf_data_processor,
         "multichoice_qa_processor": multichoice_qa_processor,
+        "opencode_instruct_ebft_processor": opencode_instruct_ebft_processor,
         "sft_processor": sft_processor,
         "vlm_hf_data_processor": vlm_hf_data_processor,
         "nemo_gym_data_processor": nemo_gym_data_processor,

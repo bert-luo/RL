@@ -1,0 +1,60 @@
+# EBFT (Energy-Based Fine-Tuning) — strided mode (paper parity setup).
+#
+# Strided mode implemented as a data transformation (Option 1): documents are
+# sliced into fixed context-window -> short-continuation pairs by the
+# OpenCodeInstructStrided dataset, then run through the SAME structured EBFT
+# pipeline (feature-matching env + GRPO). With the base model's no-chat-template
+# tokenizer the windows are effectively raw-text continuations (pretrain_mode).
+# See docs/design-docs/ebft.md §5 Phase C / §7 parity.
+#
+# Parity hyperparameters (sjelassi/ebft_openrlhf qa_code.yaml): stride/ctx/gen=8,
+# n=4, temp 0.6, lr 1e-6, alignment 1.0 / diversity 0.5, whitening on. Note:
+# advantage estimator rloo and ce_coef=0.03 are reference settings not yet
+# wired here (nemo-rl exposes "grpo"/"reinforce_plus_plus"; ce term is Phase E).
+defaults: "ebft.yaml"
+
+grpo:
+  num_generations_per_prompt: 4
+  # rloo advantage (paper qa_code.yaml). NeMo-RL's GRPO estimator with a
+  # leave-one-out baseline and NO std-normalization is exactly RLOO.
+  normalize_rewards: false
+  use_leave_one_out_baseline: true
+
+loss_fn:
+  # γ·L_CE auxiliary cross-entropy on ground-truth context tokens (paper §7,
+  # qa_code.yaml ce_coef=0.03). See nemo_rl/algorithms/loss/loss_functions.py.
+  ce_coef: 0.03
+
+policy:
+  # Growing-prefix strided windows: prompt is the full prefix up to each block
+  # boundary (docs are ~200 tokens; opencode-instruct_100k_200tok) + 8-token gen.
+  # 512 matches axolotl sequence_len and covers ~98.6% of prompt+answer lengths.
+  max_total_sequence_length: 512
+  generation:
+    max_new_tokens: 8             # strided rollout horizon (generate_max_len)
+    temperature: 0.6
+  optimizer:
+    kwargs:
+      lr: 1.0e-6
+  # Disable sequence packing: matches axolotl (micro_batch=1, no packing) and
+  # keeps the per-token ce_token_mask aligned with the dense forward.
+  sequence_packing:
+    enabled: false
+
+data:
+  train:
+    dataset_name: OpenCodeInstructStrided
+    tokenizer_name: ${policy.model_name}
+    stride: 8
+    context_length: 8
+    generate_max_len: 8
+    split_validation_size: 0.0
+    seed: ${grpo.seed}
+  validation: null
+
+env:
+  feature_matching:
+    ebft:
+      use_whitening: true
+      alignment_coef: 1.0
+      diversity_coef: 0.5
