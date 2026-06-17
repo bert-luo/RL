@@ -21,7 +21,8 @@ run live (SLURM job 49108). See §Option-2 below.
 | E5 | `run_ebft_strided.py` driver + `ebft_strided.yaml` config | ✅ done |
 | E5-smoke | 2-step integration test on Qwen2.5-1.5B (real GPU, 1 GPU) | ✅ passed |
 | E5-smoke-8gpu | 5-step integration test on Qwen2.5-1.5B (8-GPU, dp_size=8) | ✅ passed (SLURM jobs 48879, 49105, 49106 — note: sacct shows FAILED/exit-15 but this is Ray head SIGTERM during cleanup, driver exit=0 "Training complete after 5 steps.") |
-| E6 | 8-GPU 2-epoch parity run (global batch 64, 12500 steps) | 🔄 RUNNING — SLURM job 49108 (GT causal fix B4 included; prior: 49026 cancelled ~2480, 48900 bad config path, 48880 cancelled ~2340) |
+| E6 | 8-GPU 2-epoch parity run (global batch 64, 12500 steps) | 🔄 RUNNING — SLURM job 49108 (GT causal fix B4; raw-doc anchor; prior: 49026 cancelled ~2480, 48900 bad config path, 48880 cancelled ~2340) |
+| E6-B5 | Same run with anchor_offset=question_len (blocks in answer span) | 🔄 RUNNING — SLURM job 49XXX (launched in parallel with 49108 for comparison) |
 | E7 | DCP→HF conversion → HumanEval pass@{1,4,16} | ⬜ TODO |
 
 ## Phase D status (overnight run)
@@ -172,7 +173,29 @@ full document prefix as context.
   `nemo_rl/models/policy/lm_policy.py`.
 - Updated `examples/run_ebft_strided.py`: removed `_build_gold_full_seqs`, replaced
   GT feature extraction (step 2) with `policy.get_causal_block_features(doc_data, ...)`.
-- Job 49026 cancelled; smoke re-run as jobs 49105 + 49106 — both completed "Training complete after 5 steps." (SLURM marks FAILED due to Ray head cleanup SIGTERM, not a real failure). Launching full E6 run next.
+- Job 49026 cancelled; smoke re-run as jobs 49105 + 49106 — both completed "Training complete after 5 steps." (SLURM marks FAILED due to Ray head cleanup SIGTERM, not a real failure).
+- E6 launched as job 49108 with B4 fix. align ~0.22–0.35 (better than pre-B4 ~0.20 but still ~2× below Axolotl reference of cosine_sim 0.45–0.70).
+
+### Bug E6-B5: Strided blocks placed in question span instead of answer span (found 2026-06-17)
+
+**Symptom:** NeMo-RL align (cosine_sim) ~0.22–0.35 vs Axolotl cosine_sim 0.45–0.70 at step 0 — a persistent 2× gap that survived the B4 GT-causal fix.
+
+**Root cause:** NeMo-RL used ``context_length=8`` as the fixed anchor_offset (block start position) for all docs. The first strided block starts at document position 8 — deep inside the question. Axolotl D4 uses **structured data** (separate question/answer labels), detects the answer start via ``labels != -100``, and sets ``anchor_offset = max_prompt_len_in_batch``, placing all blocks within the answer/completion span. Code–completions in the answer region are much easier for the model to predict → higher GT/gen cosine similarity → more informative reward signal.
+
+**Reference (Axolotl ``strided.py`` lines 589–617):**
+```python
+if "prompt_length" in inputs or ("labels" in inputs and ...):
+    anchor_offset = max_prompt_len + ebft_min_completion_prefix
+else:
+    anchor_offset = ctx_len   # raw-document fallback
+```
+
+**Fix (2026-06-17):**
+- ``_load_and_tokenize_docs`` now returns ``(token_ids, question_len)`` pairs.
+- ``_batch_iter`` yields ``(doc_batch, batch_qlens)`` pairs.
+- Per-batch: ``anchor_offset = max(max(batch_qlens), context_length)`` — blocks start right after the longest question in the batch (matching Axolotl's structured-data logic).
+- ``anchor_offset`` threaded through ``generate_strided_blocks``, ``get_causal_block_features``, and ``train_strided`` all the way down to the mask builder in ``ebft.py``.
+- ``num_blocks`` now varies per batch; ``train/anchor_offset`` logged to W&B.
 
 **Position formula (last_token, matching Axolotl):**
   GT pos for block k = `context_length + k * stride + (gen_len − 1)`

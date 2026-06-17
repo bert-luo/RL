@@ -139,6 +139,7 @@ def num_blocks_for_doc(
     context_length: int,
     stride: int,
     gen_len: int,
+    anchor_offset: "int | None" = None,
 ) -> int:
     """Number of strided blocks that fit in a document.
 
@@ -146,10 +147,14 @@ def num_blocks_for_doc(
 
         num_blocks = (seq_len - gen_len - anchor_offset) // stride + 1
 
-    where ``anchor_offset == context_length`` for raw-document data.
+    ``anchor_offset`` is the position of the first block anchor (where blocks
+    start in the document).  For raw-document data it equals ``context_length``
+    (default); for structured Q+A data it equals the question length so that
+    blocks fall entirely within the answer/completion span.
     Returns <= 0 when the document is too short; callers must zero-grad skip.
     """
-    return (seq_len - gen_len - context_length) // stride + 1
+    offset = anchor_offset if anchor_offset is not None else context_length
+    return (seq_len - gen_len - offset) // stride + 1
 
 
 def build_strided_position_ids(
@@ -160,13 +165,14 @@ def build_strided_position_ids(
     context_length: int,
     device: "torch.device",
     batch_size: int = 1,
+    anchor_offset: "int | None" = None,
 ) -> "torch.Tensor":
     """Build position IDs for the block-parallel packed sequence.
 
     Layout: ``[prompt tokens | gen_step_0 block_0..N | gen_step_1 block_0..N | ...]``.
     Prompt tokens keep their absolute positions ``[0, prompt_len)``.
     The generated token at ``(gen_step, block_idx)`` gets position
-    ``context_length + block_idx * stride + gen_step``, matching Axolotl
+    ``anchor_offset + block_idx * stride + gen_step``, matching Axolotl
     ``build_strided_position_ids``.
 
     Args:
@@ -174,17 +180,22 @@ def build_strided_position_ids(
         num_blocks: number of strided blocks.
         gen_steps: generation tokens per block (= ``generate_max_len``).
         stride: distance between consecutive block anchor points.
-        context_length: position of the first block anchor (= ``context_length``).
+        context_length: context window size (used as anchor_offset when
+            anchor_offset is None).
         device: target device.
         batch_size: batch dimension (broadcast constant).
+        anchor_offset: position of the first block anchor.  Defaults to
+            ``context_length`` (raw-document mode).  Pass the question
+            length for structured Q+A data (blocks in the answer span).
 
     Returns:
         ``[batch_size, prompt_len + num_blocks * gen_steps]`` long tensor.
     """
+    offset = anchor_offset if anchor_offset is not None else context_length
     full_len = prompt_len + num_blocks * gen_steps
     position_ids = torch.empty((batch_size, full_len), dtype=torch.long, device=device)
     position_ids[:, :prompt_len] = torch.arange(prompt_len, device=device)
-    block_starts = torch.arange(num_blocks, device=device) * stride + context_length
+    block_starts = torch.arange(num_blocks, device=device) * stride + offset
     for gen_step in range(gen_steps):
         start = prompt_len + gen_step * num_blocks
         position_ids[:, start : start + num_blocks] = block_starts + gen_step
@@ -200,6 +211,7 @@ def build_strided_dense_mask_and_positions(
     device: "torch.device",
     batch_size: int = 1,
     dtype: "torch.dtype | None" = None,
+    anchor_offset: "int | None" = None,
 ) -> "tuple[torch.Tensor, torch.Tensor]":
     """Build the dense 4D additive attention mask and strided position IDs.
 
@@ -210,7 +222,7 @@ def build_strided_dense_mask_and_positions(
 
     * Prompt region: lower-triangular causal.
     * Generated token at ``(gen_step, block_idx)`` attends to:
-      - its context window in the prompt: positions ``< context_length + block_idx * stride``
+      - its context window in the prompt: positions ``< anchor_offset + block_idx * stride``
       - itself
       - earlier positions in the same block (same ``block_idx``, smaller ``gen_step``)
 
@@ -223,14 +235,19 @@ def build_strided_dense_mask_and_positions(
         num_blocks: number of strided blocks.
         gen_steps: generation tokens per block (= ``generate_max_len``).
         stride: distance between consecutive block anchors.
-        context_length: first block anchor position.
+        context_length: context window size; used as anchor_offset when
+            anchor_offset is None.
         device: target device.
         batch_size: batch dimension.
         dtype: float dtype for the mask (default ``torch.bfloat16``).
+        anchor_offset: position of the first block anchor.  Defaults to
+            ``context_length`` (raw-document mode).  Pass the question
+            length for structured Q+A data (blocks in the answer span).
 
     Returns:
         ``(mask [B, 1, S, S], position_ids [B, S])``.
     """
+    offset = anchor_offset if anchor_offset is not None else context_length
     if dtype is None:
         dtype = torch.bfloat16
     full_len = prompt_len + num_blocks * gen_steps
@@ -245,7 +262,7 @@ def build_strided_dense_mask_and_positions(
     for gen_step in range(gen_steps):
         for block_idx in range(num_blocks):
             gen_pos = prompt_len + gen_step * num_blocks + block_idx
-            ctx_end = block_idx * stride + context_length
+            ctx_end = block_idx * stride + offset
             # context window
             mask[:, 0, gen_pos, :ctx_end] = 0.0
             # self
@@ -256,7 +273,8 @@ def build_strided_dense_mask_and_positions(
                 mask[:, 0, gen_pos, prev_pos] = 0.0
 
     position_ids = build_strided_position_ids(
-        prompt_len, num_blocks, gen_steps, stride, context_length, device, batch_size
+        prompt_len, num_blocks, gen_steps, stride, context_length, device, batch_size,
+        anchor_offset=anchor_offset,
     )
     return mask, position_ids
 

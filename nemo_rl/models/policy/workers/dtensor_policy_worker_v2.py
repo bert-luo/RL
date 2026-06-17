@@ -771,6 +771,7 @@ class DTensorPolicyWorkerV2Impl(
         gen_len: int,
         temperature: float = 0.6,
         top_p: float = 1.0,
+        anchor_offset: "int | None" = None,
     ) -> BatchedDataDict[Any]:
         """Generate all strided blocks for a batch of documents in one packed forward.
 
@@ -794,8 +795,11 @@ class DTensorPolicyWorkerV2Impl(
                 prefix; all docs in the batch must have the same ``prompt_len``
                 (pad to the max before calling).
             stride: distance between consecutive block anchors.
-            context_length: position of the first block anchor.
+            context_length: context window size; used as anchor_offset default.
             gen_len: generation tokens per block (``generate_max_len``).
+            anchor_offset: position of the first block anchor.  Defaults to
+                ``context_length`` (raw-document mode).  Pass the question
+                length for structured Q+A data (blocks in the answer span).
             temperature: sampling temperature; 0 → argmax.
             top_p: nucleus sampling threshold (1.0 disables).
 
@@ -818,7 +822,8 @@ class DTensorPolicyWorkerV2Impl(
         B, prompt_len = prompt_ids.shape
         device = prompt_ids.device
 
-        num_blocks = num_blocks_for_doc(prompt_len, context_length, stride, gen_len)
+        _anchor = anchor_offset if anchor_offset is not None else context_length
+        num_blocks = num_blocks_for_doc(prompt_len, context_length, stride, gen_len, anchor_offset=_anchor)
         if num_blocks <= 0:
             # Document too short — return just the prompt with no generation.
             # Callers must check num_blocks and zero-grad skip.
@@ -845,6 +850,7 @@ class DTensorPolicyWorkerV2Impl(
                 device=device,
                 batch_size=B,
                 dtype=model_dtype,
+                anchor_offset=_anchor,
             )
 
             # Call the HF model directly — bypassing model_forward/ProcessedInputs
@@ -863,7 +869,7 @@ class DTensorPolicyWorkerV2Impl(
             logit_positions = []
             for block_idx in range(num_blocks):
                 if generation_step == 0:
-                    pos = context_length + block_idx * stride - 1
+                    pos = _anchor + block_idx * stride - 1
                 else:
                     pos = prompt_len + (generation_step - 1) * num_blocks + block_idx
                 logit_positions.append(pos)
@@ -1116,6 +1122,7 @@ class DTensorPolicyWorkerV2Impl(
         num_blocks: int,
         feature_layers: list[float],
         embed_method: str,
+        anchor_offset: "int | None" = None,
     ) -> BatchedDataDict[Any]:
         """Extract per-block features from original document tokens via causal attention.
 
@@ -1166,17 +1173,18 @@ class DTensorPolicyWorkerV2Impl(
         num_transformer_layers = len(hidden_states) - 1
         layer_indices = resolve_feature_layers(feature_layers, num_transformer_layers)
 
+        _anchor = anchor_offset if anchor_offset is not None else context_length
         all_block_features = []
         for blk in range(num_blocks):
             per_layer = []
             for layer_idx in layer_indices:
                 layer = hidden_states[layer_idx]  # [B, prompt_len, H]
                 if embed_method == "last_token":
-                    pos = context_length + blk * stride + (gen_len - 1)
+                    pos = _anchor + blk * stride + (gen_len - 1)
                     blk_feat = layer[:, pos, :]  # [B, H]
                 else:  # mean_pooling
                     positions = [
-                        context_length + blk * stride + step
+                        _anchor + blk * stride + step
                         for step in range(gen_len)
                     ]
                     blk_feat = layer[:, positions, :].mean(dim=1)  # [B, H]
@@ -1199,6 +1207,7 @@ class DTensorPolicyWorkerV2Impl(
         num_blocks: int,
         prompt_len: int,
         whiten_rewards: bool = True,
+        anchor_offset: "int | None" = None,
     ) -> dict[str, Any]:
         """Single REINFORCE training step on a strided packed sequence batch.
 
@@ -1241,6 +1250,7 @@ class DTensorPolicyWorkerV2Impl(
 
         assert seq_len == prompt_len + num_blocks * gen_len
 
+        _anchor = anchor_offset if anchor_offset is not None else context_length
         mask, pos_ids = build_strided_dense_mask_and_positions(
             prompt_len=prompt_len,
             num_blocks=num_blocks,
@@ -1250,6 +1260,7 @@ class DTensorPolicyWorkerV2Impl(
             device=device,
             batch_size=B,
             dtype=model_dtype,
+            anchor_offset=_anchor,
         )
 
         self.model.train()
@@ -1271,7 +1282,7 @@ class DTensorPolicyWorkerV2Impl(
         for step in range(gen_len):
             for blk in range(num_blocks):
                 if step == 0:
-                    src = context_length + blk * stride - 1
+                    src = _anchor + blk * stride - 1
                 else:
                     src = prompt_len + (step - 1) * num_blocks + blk
                 tgt = prompt_len + step * num_blocks + blk

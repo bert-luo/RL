@@ -831,6 +831,7 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
         gen_len: int,
         temperature: float = 0.6,
         top_p: float = 1.0,
+        anchor_offset: "int | None" = None,
     ) -> BatchedDataDict[Any]:
         """Generate all strided blocks for a batch of documents (Option-2 EBFT).
 
@@ -860,6 +861,7 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
                 "gen_len": gen_len,
                 "temperature": temperature,
                 "top_p": top_p,
+                "anchor_offset": anchor_offset,
             },
         )
         return BatchedDataDict.from_batches(
@@ -931,13 +933,14 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
         num_blocks: int,
         feature_layers: list[float],
         embed_method: str,
+        anchor_offset: "int | None" = None,
     ) -> BatchedDataDict[Any]:
         """Extract per-block GT features via causal forward pass on document tokens.
 
         Dispatches to ``get_causal_block_features`` on each DP-sharded worker.
         ``data`` must contain ``input_ids [B, prompt_len]`` — the raw document tokens.
-        All layout params (context_length, stride, gen_len, num_blocks) are forwarded
-        as common kwargs; only ``input_ids`` is sharded across DP workers.
+        All layout params are forwarded as common kwargs; only ``input_ids`` is
+        sharded across DP workers.
 
         Returns BatchedDataDict with ``features [B, num_blocks, feature_dim]``.
         """
@@ -964,6 +967,7 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
                 "num_blocks": num_blocks,
                 "feature_layers": feature_layers,
                 "embed_method": embed_method,
+                "anchor_offset": anchor_offset,
             },
         )
         return BatchedDataDict.from_batches(
@@ -977,6 +981,7 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
         context_length: int,
         gen_len: int,
         whiten_rewards: bool = True,
+        anchor_offset: "int | None" = None,
     ) -> list[dict[str, Any]]:
         """Single REINFORCE training step on a strided packed sequence batch.
 
@@ -1018,6 +1023,7 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
                 "num_blocks": num_blocks,
                 "prompt_len": prompt_len,
                 "whiten_rewards": whiten_rewards,
+                "anchor_offset": anchor_offset,
             },
         )
         return self.worker_group.get_all_worker_results(futures)
