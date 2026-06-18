@@ -13,9 +13,12 @@ ebft_strided:
   stride: 8
   context_length: 8
   gen_len: 8
-  # prompt_len determines how many blocks: num_blocks = (prompt_len-gen_len-ctx)//stride+1
-  # 200 tokens → 24 blocks with the above defaults
-  prompt_len: 200
+  # prompt_len determines how many blocks; actual count varies per batch because
+  # blocks start at anchor_offset = max(question_len, context_length):
+  #   num_blocks ≈ (prompt_len - anchor_offset - gen_len) // stride + 1
+  # 1024 tokens, anchor_offset≈150 → ~109 blocks, ~872 generated tokens (matches ORL)
+  # 200  tokens, anchor_offset≈150 →   ~6 blocks,  ~48 generated tokens (old, wrong)
+  prompt_len: 1024
 
   # ---- sampling ----
   n_samples_per_prompt: 4    # completions per document; diversity uses leave-one-out
