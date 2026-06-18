@@ -13,11 +13,11 @@ ebft_strided:
   stride: 8
   context_length: 8
   gen_len: 8
-  # prompt_len determines how many blocks; actual count varies per batch because
-  # blocks start at anchor_offset = max(question_len, context_length):
-  #   num_blocks ≈ (prompt_len - anchor_offset - gen_len) // stride + 1
-  # 1024 tokens, anchor_offset≈150 → ~109 blocks, ~872 generated tokens (matches ORL)
-  # 200  tokens, anchor_offset≈150 →   ~6 blocks,  ~48 generated tokens (old, wrong)
+  # prompt_len sets packed chunk size. Data loading concatenates all q+a docs into a
+  # flat token stream and slices into non-overlapping prompt_len-token chunks (matching ORL).
+  # anchor_offset = context_length, so num_blocks is fixed:
+  #   num_blocks = (prompt_len - context_length - gen_len) // stride + 1
+  # 1024 tokens → (1024-8-8)//8 + 1 = 127 blocks, 1016 generated tokens (matches ORL)
   prompt_len: 1024
 
   # ---- sampling ----
@@ -49,7 +49,8 @@ ebft_strided:
   ce_coef: 0.03
 
   # ---- training ----
-  # 2 epochs on sjelassi/opencode-instruct_100k_200tok (100k docs / doc_batch 16 = 6250 steps/epoch)
+  # sjelassi/opencode-instruct_100k_200tok: 100k docs packed into ~33k chunks of 1024 tokens
+  # (chunk count depends on avg doc length; at doc_batch=16 → ~2000 steps/epoch)
   max_steps: 12500
   log_every: 10
   save_every: 500

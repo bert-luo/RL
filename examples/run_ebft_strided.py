@@ -1,16 +1,22 @@
 """Option-2 block-parallel strided EBFT driver.
 
 Flow per training step:
-  1. Sample a micro-batch of documents (truncated to prompt_len tokens)
+  1. Sample a micro-batch of packed sequences (each exactly prompt_len tokens)
   2. generate_strided_blocks → packed generated sequences
   3. get_causal_block_features on original doc tokens → GT features [B, num_blocks, D]
      (standard causal forward pass; GT tokens have full document prefix as context,
-      matching OpenRLHF / Axolotl behaviour)
+      matching OpenRLHF behaviour)
   4. get_strided_features on gen_out → gen features [B*n, num_blocks, D]
   5. Rearrange features into (doc×block) groups → feature_matching_rewards_and_metrics
   6. Compute per-block advantages (RLOO or raw rewards)
   7. prepare_for_training → train_strided (REINFORCE + optional CE loss) → prepare_for_lp_inference
   8. Log metrics to console / W&B / TensorBoard
+
+Data loading matches OpenRLHF's QADataset / pack_to_fixed_chunks behaviour:
+  - Tokenize all q+a pairs (with EOS separator between docs)
+  - Concatenate into one flat token stream
+  - Slice into non-overlapping prompt_len-token chunks
+  - anchor_offset = context_length (blocks span the full chunk, no per-doc offset)
 
 Run:
   uv run python examples/run_ebft_strided.py
@@ -54,48 +60,56 @@ _DEFAULT_CONFIG = os.path.join(_THIS_DIR, "configs", "ebft_strided.yaml")
 # ---------------------------------------------------------------------------
 
 
-def _load_and_tokenize_docs(
+def _load_and_pack_docs(
     cfg: dict,
     tokenizer,
     prompt_len: int,
-) -> list[tuple[list[int], int]]:
-    """Load OpenCodeInstruct docs and truncate each to exactly prompt_len tokens.
+) -> list[list[int]]:
+    """Load OpenCodeInstruct docs and pack them into fixed-length prompt_len-token chunks.
 
-    Returns ``(token_ids, question_len)`` pairs.  ``question_len`` is the number
-    of tokens in the question alone; the driver uses
-    ``max(question_lens_in_batch, context_length)`` as ``anchor_offset`` so that
-    strided blocks fall within the answer/completion span, matching Axolotl's
-    structured-data behaviour and producing higher GT/gen cosine similarity.
+    Matches OpenRLHF's QADataset / pack_to_fixed_chunks behaviour:
+      - Tokenize each (question, answer) pair
+      - Insert EOS token between consecutive docs
+      - Concatenate into one flat stream
+      - Slice into non-overlapping prompt_len-token chunks (drop the final partial chunk)
+
+    anchor_offset is context_length (NOT question_len), so blocks span the full
+    chunk (positions context_length … prompt_len-gen_len), matching ORL's constant
+    num_blocks = (prompt_len - gen_len - context_len) // stride + 1.
     """
     data_cfg = cfg["data"]
     raw = load_dataset(data_cfg["dataset_name"], split=data_cfg["split"])
     if data_cfg.get("max_docs") is not None:
         raw = raw.select(range(min(data_cfg["max_docs"], len(raw))))
 
-    docs = []
+    eos_id = tokenizer.eos_token_id if tokenizer.eos_token_id is not None else tokenizer.pad_token_id
+    flat_ids: list[int] = []
     for row in raw:
         q_ids = tokenizer.encode(row["question"], add_special_tokens=False)
-        a_ids = tokenizer.encode("\n" + row["answer"], add_special_tokens=False)
-        ids = q_ids + a_ids
-        if len(ids) >= prompt_len:
-            docs.append((ids[:prompt_len], len(q_ids)))
+        a_ids = tokenizer.encode(row["answer"], add_special_tokens=False)
+        flat_ids.extend(q_ids + a_ids)
+        if eos_id is not None:
+            flat_ids.append(eos_id)
+
+    chunks = [
+        flat_ids[i : i + prompt_len]
+        for i in range(0, len(flat_ids) - prompt_len + 1, prompt_len)
+    ]
 
     print(
-        f"Loaded {len(docs)} docs ≥ {prompt_len} tokens "
-        f"(from {len(raw)} raw, split={data_cfg['split']})"
+        f"Packed {len(raw)} docs ({len(flat_ids)} tokens) into "
+        f"{len(chunks)} chunks of {prompt_len} tokens (split={data_cfg['split']})"
     )
-    return docs
+    return chunks
 
 
-def _batch_iter(docs: list[tuple[list[int], int]], batch_size: int):
-    """Yield ``([B, T], [B] question_lens)`` pairs from a flat list of doc tuples."""
+def _batch_iter(docs: list[list[int]], batch_size: int):
+    """Yield ``[B, T]`` tensors from a flat list of fixed-length token chunks."""
     for i in range(0, len(docs), batch_size):
         chunk = docs[i : i + batch_size]
         if not chunk:
             break
-        tokens = [d[0] for d in chunk]
-        qlens = [d[1] for d in chunk]
-        yield torch.tensor(tokens, dtype=torch.long), qlens
+        yield torch.tensor(chunk, dtype=torch.long)
 
 
 # ---------------------------------------------------------------------------
@@ -197,16 +211,14 @@ def main() -> None:
     log_every = ebft_cfg["log_every"]
     save_every = ebft_cfg["save_every"]
 
-    # num_blocks is now variable per batch (depends on per-batch anchor_offset).
-    # Compute the minimum possible value (anchor = context_length) as a sanity check.
     num_blocks = num_blocks_for_doc(prompt_len, context_length, stride, gen_len)
     assert num_blocks >= 1, (
         f"prompt_len={prompt_len} is too short for ctx={context_length} "
         f"stride={stride} gen_len={gen_len}"
     )
-    print(f"Strided layout: prompt_len={prompt_len} max_num_blocks={num_blocks} "
+    print(f"Strided layout: prompt_len={prompt_len} num_blocks={num_blocks} "
           f"gen_len={gen_len} stride={stride} ctx={context_length} "
-          f"(actual num_blocks varies per batch based on question length)")
+          f"(ORL-matching: anchor_offset=context_length, blocks span full chunk)")
 
     config["logger"]["log_dir"] = get_next_experiment_dir(config["logger"]["log_dir"])
     print(f"Log dir: {config['logger']['log_dir']}")
@@ -237,12 +249,25 @@ def main() -> None:
     logger = Logger(config["logger"])
     ckpt_cfg = config["checkpointing"]
 
-    docs = _load_and_tokenize_docs(config, tokenizer, prompt_len)
-    assert docs, f"No documents found with ≥ {prompt_len} tokens."
+    docs = _load_and_pack_docs(config, tokenizer, prompt_len)
+    assert docs, f"No packed chunks produced — prompt_len={prompt_len} may be too large for the dataset."
 
     batch_size = config["policy"]["train_global_batch_size"]
     # We generate n samples per doc, so expand the raw batch size accordingly
     doc_batch_size = max(1, batch_size // n)
+
+    # anchor_offset is fixed at context_length (matching ORL), so num_blocks is constant.
+    # Blocks span positions context_length … prompt_len-gen_len across the full packed chunk.
+    anchor_offset = context_length
+    batch_num_blocks = num_blocks_for_doc(
+        prompt_len, context_length, stride, gen_len, anchor_offset=anchor_offset
+    )
+    assert batch_num_blocks >= 1, (
+        f"prompt_len={prompt_len} is too short for ctx={context_length} "
+        f"stride={stride} gen_len={gen_len}"
+    )
+    print(f"Fixed anchor_offset={anchor_offset}, num_blocks={batch_num_blocks} "
+          f"(matches ORL: blocks span full {prompt_len}-token chunk)")
 
     policy.prepare_for_lp_inference()
 
@@ -250,20 +275,9 @@ def main() -> None:
     epoch = 0
     while global_step < max_steps:
         epoch += 1
-        for doc_batch, batch_qlens in _batch_iter(docs, doc_batch_size):
+        for doc_batch in _batch_iter(docs, doc_batch_size):
             if global_step >= max_steps:
                 break
-
-            # anchor_offset = max question length in batch, clamped to at least
-            # context_length so there's room for at least one block.
-            anchor_offset = max(max(batch_qlens), context_length)
-
-            # Recompute num_blocks for this batch's anchor_offset.
-            batch_num_blocks = num_blocks_for_doc(
-                prompt_len, context_length, stride, gen_len, anchor_offset=anchor_offset
-            )
-            if batch_num_blocks <= 0:
-                continue  # doc too short for this anchor — skip batch
 
             B = doc_batch.shape[0]
             # Expand documents n times: [B, T] → [B*n, T]
@@ -294,7 +308,7 @@ def main() -> None:
 
             # ----------------------------------------------------------------
             # 2. GT features via causal forward pass on original document tokens.
-            #    anchor_offset places GT extraction positions within the answer span.
+            #    anchor_offset=context_length → extraction spans the full packed chunk.
             # ----------------------------------------------------------------
             doc_data = BatchedDataDict({"input_ids": doc_batch})
             gt_out = policy.get_causal_block_features(
