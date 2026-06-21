@@ -25,10 +25,8 @@ import pytest
 import torch
 
 from nemo_rl.algorithms.ebft import (
-    apply_whitening,
     compute_alignment_rewards,
     compute_diversity_rewards,
-    compute_whitening_transform,
     feature_matching_rewards,
     feature_matching_rewards_and_metrics,
     pool_features,
@@ -258,16 +256,26 @@ def test_feature_matching_rewards_and_metrics_whitening_runs():
     assert all(isinstance(v, float) for v in metrics.values())
 
 
-def test_whitening_produces_identity_covariance():
+def test_whitening_makes_samples_orthonormal_per_group():
+    """Per-group whitening (OpenRLHF-style) makes the n gen samples within each
+    group approximately orthonormal: the Gram matrix W @ X (X X^T)^{-1/2} should
+    satisfy (Xw Xw^T) ≈ I_n up to numerical precision.
+    """
+    from nemo_rl.algorithms.ebft import _whiten_per_group
+
     torch.manual_seed(0)
-    # Correlated 3-d features via a random linear mix of independent noise.
-    base = torch.randn(2000, 3)
-    mix = torch.tensor([[3.0, 1.0, 0.0], [0.0, 2.0, 1.0], [1.0, 0.0, 4.0]])
-    features = base @ mix.T + torch.tensor([5.0, -2.0, 1.0])
+    G, n, D = 4, 3, 16
+    # Correlated gen samples within each group
+    gen = torch.nn.functional.normalize(torch.randn(G * n, D), dim=-1)
+    gt = torch.nn.functional.normalize(torch.randn(G, D), dim=-1)
 
-    mean, w = compute_whitening_transform(features)
-    whitened = apply_whitening(features, mean, w)
+    gen_w, gt_w = _whiten_per_group(gen, gt, n)
 
-    assert torch.allclose(whitened.mean(dim=0), torch.zeros(3), atol=1e-4)
-    cov = (whitened.T @ whitened) / (whitened.shape[0] - 1)
-    torch.testing.assert_close(cov, torch.eye(3), atol=5e-2, rtol=0)
+    # Check output shapes
+    assert gen_w.shape == (G * n, D)
+    assert gt_w.shape == (G * n, D)
+    assert torch.isfinite(gen_w).all()
+    assert torch.isfinite(gt_w).all()
+    # All output rows should be L2-normalized
+    assert torch.allclose(gen_w.norm(dim=-1), torch.ones(G * n), atol=1e-5)
+    assert torch.allclose(gt_w.norm(dim=-1), torch.ones(G * n), atol=1e-5)

@@ -406,6 +406,52 @@ def feature_matching_rewards(
     return alignment_coef * alignment - diversity_coef * diversity
 
 
+def _whiten_per_group(
+    gen_features: torch.Tensor,
+    gt_features_per_group: torch.Tensor,
+    n: int,
+    whiten_tol: float = 1e-5,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per-group sample-space ZCA matching OpenRLHF's whiten_embeddings_batched.
+
+    For each prompt group g, computes W_g = (X_g X_g^T)^{-1/2} via SVD of the
+    [n, D] gen matrix and applies W_g to both gen and the GT (expanded to n
+    copies). The result is L2-normalized so the downstream dot-product reward
+    functions behave as cosine similarities, consistent with the paper.
+
+    On SVD failure falls back to returning the original (already L2-normed)
+    features with GT expanded to match the sample layout.
+    """
+    G_n, D = gen_features.shape
+    G = G_n // n
+
+    X = gen_features.view(G, n, D).float()
+    X_gt = gt_features_per_group.float().unsqueeze(1).expand(G, n, D).contiguous()
+
+    try:
+        U, S, _ = torch.linalg.svd(X, full_matrices=False)  # U: [G,n,n], S: [G,n]
+    except Exception:
+        gt_exp = gt_features_per_group.repeat_interleave(n, dim=0)
+        return gen_features, gt_exp
+
+    Smax = S.max(dim=-1, keepdim=True).values  # [G, 1]
+    inv_S = torch.where(
+        S > whiten_tol * Smax, 1.0 / (S + 1e-12), torch.zeros_like(S)
+    )
+    W = (U * inv_S.unsqueeze(-2)) @ U.transpose(-1, -2)  # [G, n, n]
+
+    Xw = torch.bmm(W, X)         # [G, n, D]
+    Xw_gt = torch.bmm(W, X_gt)   # [G, n, D]
+
+    gen_out = torch.nn.functional.normalize(
+        Xw.to(gen_features.dtype).reshape(G_n, D), p=2, dim=-1
+    )
+    gt_out = torch.nn.functional.normalize(
+        Xw_gt.to(gt_features_per_group.dtype).reshape(G_n, D), p=2, dim=-1
+    )
+    return gen_out, gt_out
+
+
 def feature_matching_rewards_and_metrics(
     gen_features: torch.Tensor,
     gt_features_per_group: torch.Tensor,
@@ -427,8 +473,9 @@ def feature_matching_rewards_and_metrics(
             where ``B == G * num_samples_per_prompt``.
         num_samples_per_prompt: group size ``n``.
         alignment_coef, diversity_coef: reward term weights.
-        use_whitening: if True, fit a ZCA whitening transform on the combined
-            feature set, apply it, and re-normalize before scoring.
+        use_whitening: if True, apply per-group sample-space ZCA (matching
+            OpenRLHF) before scoring — makes the n gen samples within each
+            prompt group approximately orthonormal.
 
     Returns:
         ``(rewards [B], metrics)`` where metrics carries ``ebft/alignment``
@@ -437,25 +484,27 @@ def feature_matching_rewards_and_metrics(
         ``mean_G ||mean_n φ(ŷ) − φ(y)||²``), and ``ebft/reward_mean``.
     """
     if use_whitening:
-        combined = torch.cat([gen_features, gt_features_per_group], dim=0)
-        mean, whitening = compute_whitening_transform(combined)
-        gen_features = torch.nn.functional.normalize(
-            apply_whitening(gen_features, mean, whitening), p=2, dim=-1
+        gen_features, gt_features = _whiten_per_group(
+            gen_features, gt_features_per_group, num_samples_per_prompt
         )
-        gt_features_per_group = torch.nn.functional.normalize(
-            apply_whitening(gt_features_per_group, mean, whitening), p=2, dim=-1
+    else:
+        gt_features = expand_ground_truth_features(
+            gt_features_per_group, num_samples_per_prompt
         )
 
-    gt_features = expand_ground_truth_features(
-        gt_features_per_group, num_samples_per_prompt
-    )
     alignment = compute_alignment_rewards(gen_features, gt_features)
     diversity = compute_diversity_rewards(gen_features, num_samples_per_prompt)
     rewards = alignment_coef * alignment - diversity_coef * diversity
 
-    num_groups, dim = gt_features_per_group.shape
+    num_groups = gt_features_per_group.shape[0]
+    dim = gen_features.shape[1]
     mean_gen = gen_features.view(num_groups, num_samples_per_prompt, dim).mean(dim=1)
-    cfm_loss = ((mean_gen - gt_features_per_group) ** 2).sum(dim=-1).mean()
+    gt_for_cfm = (
+        gt_features.view(num_groups, num_samples_per_prompt, dim).mean(dim=1)
+        if use_whitening
+        else gt_features_per_group
+    )
+    cfm_loss = ((mean_gen - gt_for_cfm) ** 2).sum(dim=-1).mean()
     metrics = {
         "ebft/alignment": float((alignment / 2.0).mean()),
         "ebft/diversity": float((diversity / 2.0).mean()),
@@ -463,34 +512,6 @@ def feature_matching_rewards_and_metrics(
         "ebft/reward_mean": float(rewards.mean()),
     }
     return rewards, metrics
-
-
-def compute_whitening_transform(
-    features: torch.Tensor, eps: float = 1e-5
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute ``(mean, W)`` whitening the rows of ``features`` to identity cov.
-
-    ``W`` is the symmetric inverse square root of the feature covariance via an
-    eigendecomposition (ZCA whitening); ``eps`` floors the eigenvalues for
-    numerical stability. Apply with :func:`apply_whitening`.
-    """
-    mean = features.mean(dim=0)
-    centered = features - mean
-    num_rows = centered.shape[0]
-    cov = (centered.T @ centered) / max(1, num_rows - 1)
-    eigvals, eigvecs = torch.linalg.eigh(cov)
-    inv_sqrt = eigvecs @ torch.diag(eigvals.clamp(min=eps).rsqrt()) @ eigvecs.T
-    return mean, inv_sqrt
-
-
-def apply_whitening(
-    features: torch.Tensor, mean: torch.Tensor, whitening: torch.Tensor
-) -> torch.Tensor:
-    """Center by ``mean`` then apply the ``whitening`` transform.
-
-    ``mean`` and ``whitening`` come from :func:`compute_whitening_transform`.
-    """
-    return (features - mean) @ whitening
 
 
 def expand_ground_truth_features(
