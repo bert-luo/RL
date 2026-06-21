@@ -207,6 +207,18 @@ concat (matching each other but differing from OpenRLHF's concat-then-norm). Kep
 since Axolotl already validates the training signal and we want NeMo-RL ↔ Axolotl parity
 first before considering alignment with the original OpenRLHF norm convention.
 
+**Whitening note — NeMo-RL vs OpenRLHF differ significantly:**
+
+| Aspect | NeMo-RL (`ebft.py`) | OpenRLHF (`embedding_utils.py`) |
+|---|---|---|
+| Axis whitened | Feature space (D×D covariance) | Sample space (N×N Gram, via SVD) |
+| Scope | One global transform for the whole batch | Per prompt group independently |
+| Method | Eigendecomposition of feature covariance | SVD of the N×D sample matrix → `W = U diag(1/S) U^T` |
+| Post-whitening L2 norm | Yes | No (`normalize=False`) |
+| Input shape | Pooled `[B, D]` | Unflattened `(num_prompts, n_samples, num_blocks, seq_len, num_features, hidden)` |
+
+NeMo-RL's ZCA decorrelates **feature dimensions** globally (removes correlations in the D-dim feature space). OpenRLHF's ZCA makes the **n_samples within each prompt group** approximately orthonormal (whitening in sample space, applied per-group). These solve different problems — the paper only says "optional whitening (ZCA on features) ≈ optimizing χ² divergence" without specifying which axis; the per-group sample-space variant is an OpenRLHF implementation choice not documented in the paper. Reconciling these is part of the "Whitening polish" Phase E TODO.
+
 ### Phase E launch crib (Option-2 block-parallel strided)
 
 Full E6 parity run (8-GPU, 2 epochs, global batch 64):

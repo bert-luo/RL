@@ -105,11 +105,8 @@ def _load_and_pack_docs(
 
 def _batch_iter(docs: list[list[int]], batch_size: int):
     """Yield ``[B, T]`` tensors from a flat list of fixed-length token chunks."""
-    for i in range(0, len(docs), batch_size):
-        chunk = docs[i : i + batch_size]
-        if not chunk:
-            break
-        yield torch.tensor(chunk, dtype=torch.long)
+    for i in range(0, len(docs) - batch_size + 1, batch_size):
+        yield torch.tensor(docs[i : i + batch_size], dtype=torch.long)
 
 
 # ---------------------------------------------------------------------------
@@ -208,6 +205,7 @@ def main() -> None:
     advantage_estimator = ebft_cfg.get("advantage_estimator", "rloo")
     ce_coef = float(ebft_cfg.get("ce_coef", 0.0))
     max_steps = ebft_cfg["max_steps"]
+    start_step = ebft_cfg.get("start_step", 0)
     log_every = ebft_cfg["log_every"]
     save_every = ebft_cfg["save_every"]
 
@@ -271,13 +269,17 @@ def main() -> None:
 
     policy.prepare_for_lp_inference()
 
-    global_step = 0
+    global_step = start_step
+    steps_to_skip = start_step
     epoch = 0
     while global_step < max_steps:
         epoch += 1
         for doc_batch in _batch_iter(docs, doc_batch_size):
             if global_step >= max_steps:
                 break
+            if steps_to_skip > 0:
+                steps_to_skip -= 1
+                continue
 
             B = doc_batch.shape[0]
             # Expand documents n times: [B, T] → [B*n, T]

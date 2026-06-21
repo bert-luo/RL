@@ -52,6 +52,7 @@ ebft_strided:
   # sjelassi/opencode-instruct_100k_200tok: 100k docs packed into ~33k chunks of 1024 tokens
   # (chunk count depends on avg doc length; at doc_batch=16 → ~2000 steps/epoch)
   max_steps: 12500
+  start_step: 0
   log_every: 10
   save_every: 500
 
