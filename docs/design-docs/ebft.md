@@ -217,7 +217,9 @@ first before considering alignment with the original OpenRLHF norm convention.
 | Post-whitening L2 norm | Yes | No (`normalize=False`) |
 | Input shape | Pooled `[B, D]` | Unflattened `(num_prompts, n_samples, num_blocks, seq_len, num_features, hidden)` |
 
-NeMo-RL's ZCA decorrelates **feature dimensions** globally (removes correlations in the D-dim feature space). OpenRLHF's ZCA makes the **n_samples within each prompt group** approximately orthonormal (whitening in sample space, applied per-group). These solve different problems — the paper only says "optional whitening (ZCA on features) ≈ optimizing χ² divergence" without specifying which axis; the per-group sample-space variant is an OpenRLHF implementation choice not documented in the paper. Reconciling these is part of the "Whitening polish" Phase E TODO.
+NeMo-RL's ZCA decorrelates **feature dimensions** globally (removes correlations in the D-dim feature space). OpenRLHF's ZCA makes the **n_samples within each prompt group** approximately orthonormal (whitening in sample space, applied per-group). These solve different problems — the paper only says "optional whitening (ZCA on features) ≈ optimizing χ² divergence" without specifying which axis; the per-group sample-space variant is an OpenRLHF implementation choice not documented in the paper.
+
+**Bug E6-B7 (whitening): FIXED (2026-06-21).** NeMo-RL was using global feature-space ZCA (D×D covariance eigendecomposition, one transform for the whole batch) instead of OpenRLHF's per-group sample-space ZCA (SVD of the [n, D] gen matrix per prompt group, making the n samples within each group approximately orthonormal). Replaced `compute_whitening_transform`/`apply_whitening` with `_whiten_per_group` in `nemo_rl/algorithms/ebft.py`. Committed at `9aa5fbcb`. Parity run 49619 (`ebft_strided_parity_whitening`) launched (8-GPU, 2-epoch, fresh from base). Step-10 metrics: `align=0.5886` — in the Axolotl reference range (0.45–0.70). ✅
 
 ### Phase E launch crib (Option-2 block-parallel strided)
 
