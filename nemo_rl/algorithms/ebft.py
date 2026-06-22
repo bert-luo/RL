@@ -435,13 +435,23 @@ def _whiten_per_group(
         return gen_features, gt_exp
 
     Smax = S.max(dim=-1, keepdim=True).values  # [G, 1]
-    inv_S = torch.where(
-        S > whiten_tol * Smax, 1.0 / (S + 1e-12), torch.zeros_like(S)
-    )
+    above_tol = S > whiten_tol * Smax           # [G, n] bool
+    inv_S = torch.where(above_tol, 1.0 / (S + 1e-12), torch.zeros_like(S))
     W = (U * inv_S.unsqueeze(-2)) @ U.transpose(-1, -2)  # [G, n, n]
 
     Xw = torch.bmm(W, X)         # [G, n, D]
     Xw_gt = torch.bmm(W, X_gt)   # [G, n, D]
+
+    # For rank-deficient groups (effective rank < n), fall back to the original
+    # L2-normed features instead of applying the truncated projection. Truncated
+    # whitening collapses near-duplicate samples onto a shared subspace, making
+    # them parallel after L2-norm (diversity → 2) — the opposite of intent.
+    # ORL falls back to unwhitened for these groups, keeping diversity at the
+    # raw cosine_sim level (~0.14 mean) rather than driving it toward 2.
+    full_rank = above_tol.all(dim=-1)              # [G] — True where rank == n
+    full_rank_3d = full_rank.view(G, 1, 1)         # broadcast over [G, n, D]
+    Xw    = torch.where(full_rank_3d, Xw, X)
+    Xw_gt = torch.where(full_rank_3d, Xw_gt, X_gt)
 
     gen_out = torch.nn.functional.normalize(
         Xw.to(gen_features.dtype).reshape(G_n, D), p=2, dim=-1
