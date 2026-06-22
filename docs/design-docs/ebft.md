@@ -221,6 +221,8 @@ NeMo-RL's ZCA decorrelates **feature dimensions** globally (removes correlations
 
 **Bug E6-B7 (whitening): FIXED (2026-06-21).** NeMo-RL was using global feature-space ZCA (D×D covariance eigendecomposition, one transform for the whole batch) instead of OpenRLHF's per-group sample-space ZCA (SVD of the [n, D] gen matrix per prompt group, making the n samples within each group approximately orthonormal). Replaced `compute_whitening_transform`/`apply_whitening` with `_whiten_per_group` in `nemo_rl/algorithms/ebft.py`. Committed at `9aa5fbcb`. Parity run 49619 (`ebft_strided_parity_whitening`) launched (8-GPU, 2-epoch, fresh from base). Step-10 metrics: `align=0.5886` — in the Axolotl reference range (0.45–0.70). ✅
 
+**Bug E6-B8 (whitening rank-deficiency): FIXED (2026-06-22).** `_whiten_per_group` applied a truncated whitening transform (zeroing small singular values) to rank-deficient groups. When n=4 rollouts are near-duplicate (rank-1 SVD), this collapses all 4 samples to parallel vectors after L2-norm, driving diversity → 2 (maximum) instead of → 0 — the opposite of intent. Observable symptom in run 49619: diversity rose from 0.47 at step 10 to 0.74 at step 12500, compared to ORL's stable 0.14. Fix: detect groups where effective rank < n (`above_tol.all(dim=-1)`) and fall back to the original L2-normed features for those groups, matching ORL's behavior (raw cosine_sim ≈ 0.14 mean for ~25% rank-deficient groups). Committed at `3e5c28f4`. Parity run 49689 (`ebft_strided_parity_whitening2`) launched (8-GPU, fresh from base). 🔄 RUNNING
+
 ### Phase E launch crib (Option-2 block-parallel strided)
 
 Full E6 parity run (8-GPU, 2 epochs, global batch 64):
