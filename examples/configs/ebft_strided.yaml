@@ -124,7 +124,7 @@ policy:
 
 logger:
   log_dir: "experiments/ebft_strided_parity_divcoef01"
-  wandb_enabled: true
+  wandb_enabled: false
   swanlab_enabled: false
   tensorboard_enabled: false
   mlflow_enabled: false
