@@ -32,7 +32,7 @@ ebft_strided:
 
   # ---- reward ----
   alignment_coef: 1.0
-  diversity_coef: 0.5
+  diversity_coef: 0.1
   # ZCA whitening on feature vectors before cosine-similarity scoring (matches Axolotl).
   # This is feature-space decorrelation, distinct from reward z-scoring.
   use_whitening: true
@@ -123,7 +123,7 @@ policy:
       total_iters: 375    # 3% × 12500 steps
 
 logger:
-  log_dir: "experiments/ebft_strided_parity"
+  log_dir: "experiments/ebft_strided_parity_divcoef01"
   wandb_enabled: true
   swanlab_enabled: false
   tensorboard_enabled: false
